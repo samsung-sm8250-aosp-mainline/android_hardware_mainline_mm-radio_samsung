@@ -1,11 +1,17 @@
 service vendor.radio-hal /vendor/bin/hw/android.hardware.mm-radio-service
     interface aidl android.hardware.radio.config.IRadioConfig/default
     interface aidl android.hardware.radio.data.IRadioData/slot1
+    interface aidl android.hardware.radio.data.IRadioData/slot2
     interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
+    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot2
     interface aidl android.hardware.radio.modem.IRadioModem/slot1
+    interface aidl android.hardware.radio.modem.IRadioModem/slot2
     interface aidl android.hardware.radio.network.IRadioNetwork/slot1
+    interface aidl android.hardware.radio.network.IRadioNetwork/slot2
     interface aidl android.hardware.radio.sim.IRadioSim/slot1
+    interface aidl android.hardware.radio.sim.IRadioSim/slot2
     interface aidl android.hardware.radio.voice.IRadioVoice/slot1
+    interface aidl android.hardware.radio.voice.IRadioVoice/slot2
     setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/data/vendor/dbus/system_bus_socket
     class main
     user root

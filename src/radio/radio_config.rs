@@ -5,16 +5,21 @@
  * Copyright (C) 2023 The GloDroid Project
  */
 
-use crate::utils::iradio::{
-    declare_async_iradio, entry_check, invalid_arg, not_implemented, okay, resp, resp_ok, shared,
-    sharedmut,
+use crate::utils::{
+    iradio::{
+        declare_async_iradio, entry_check, invalid_arg, not_implemented, okay, resp, resp_ok,
+        shared, sharedmut,
+    },
+    sysprop::is_dsds,
 };
 use android_hardware_radio::aidl::android::hardware::radio::RadioIndicationType::*;
 use android_hardware_radio_config::aidl::android::hardware::radio::config::{
     IRadioConfig::*, IRadioConfigIndication::*, IRadioConfigResponse::*, PhoneCapability::*,
     SimPortInfo::*, SimSlotStatus::*, SlotPortMapping::*,
 };
-use android_hardware_radio_sim::aidl::android::hardware::radio::sim::CardStatus::STATE_PRESENT;
+use android_hardware_radio_sim::aidl::android::hardware::radio::sim::CardStatus::{
+    STATE_ABSENT, STATE_PRESENT,
+};
 use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use log::info;
@@ -59,7 +64,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
     }
     async fn getNumOfLiveModems(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getNumOfLiveModemsResponse, 0);
-        resp!(&self).getNumOfLiveModemsResponse(&resp_ok(serial), 0)
+        resp!(&self).getNumOfLiveModemsResponse(&resp_ok(serial), if is_dsds() { 2 } else { 1 })
     }
     async fn getPhoneCapability(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getPhoneCapabilityResponse, &Default::default());
@@ -68,7 +73,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
             maxActiveData: 1,
             maxActiveInternetData: 1,
             maxActiveVoice: 1,
-            logicalModemIds: vec![0],
+            logicalModemIds: if is_dsds() { vec![0, 1] } else { vec![0] },
         };
         resp!(&self).getPhoneCapabilityResponse(&resp_ok(serial), &pc)
     }
@@ -96,7 +101,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
         shared.response = Some(radio_response.clone());
         shared.indication = Some(radio_indication.clone());
         shared.modem_bound = true; /* for compatibility */
-        shared.slot_status = vec![SimSlotStatus {
+        let mut slots = vec![SimSlotStatus {
             cardState: STATE_PRESENT,
             portInfo: vec![SimPortInfo {
                 iccId: String::new(),
@@ -105,6 +110,18 @@ impl IRadioConfigAsyncServer for RadioConfig {
             }],
             ..Default::default()
         }];
+        if is_dsds() {
+            slots.push(SimSlotStatus {
+                cardState: STATE_ABSENT,
+                portInfo: vec![SimPortInfo {
+                    iccId: String::new(),
+                    logicalSlotId: 1,
+                    portActive: true,
+                }],
+                ..Default::default()
+            });
+        }
+        shared.slot_status = slots;
         radio_indication
             .simSlotsStatusChanged(RadioIndicationType::UNSOLICITED, &shared.slot_status)?;
 

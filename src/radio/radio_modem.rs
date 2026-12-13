@@ -12,6 +12,7 @@ use crate::{
         iradio::{
             declare_async_iradio, def, entry_check, not_implemented, okay, shared, sharedmut,
         },
+        sysprop,
     },
 };
 use android_hardware_radio::aidl::android::hardware::radio::{
@@ -34,6 +35,8 @@ use zbus::export::async_trait::async_trait;
 #[derive(Default)]
 pub struct RadioModemShared {
     modem_bound: bool,
+    secondary_slot: bool,
+    slot_index: usize,
     response: Option<binder::Strong<dyn IRadioModemResponse>>,
     indication: Option<binder::Strong<dyn IRadioModemIndication>>,
 
@@ -50,6 +53,37 @@ pub struct RadioModem {
     pub shared: Arc<RwLock<RadioModemShared>>,
 }
 
+impl RadioModem {
+    pub fn new(slot_index: usize) -> Self {
+        Self {
+            shared: Arc::new(RwLock::new(RadioModemShared { slot_index, ..Default::default() })),
+        }
+    }
+
+    async fn resolve_imei(&self) -> (String, String) {
+        let (secondary, mp) = {
+            let shared = shared!(&self);
+            (shared.secondary_slot, shared.modem_proxy.clone())
+        };
+        let svn = sysprop::get_prop("vendor.r8q.modem.imeisv")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "01".to_string());
+        let imei = if secondary {
+            sysprop::get_prop("vendor.r8q.modem.imei2").unwrap_or_default()
+        } else if let Some(mp) = mp {
+            let mm_imei = mp.equipment_identifier().await.unwrap_or_default();
+            if !mm_imei.is_empty() {
+                mm_imei
+            } else {
+                sysprop::get_prop("vendor.r8q.modem.imei1").unwrap_or_default()
+            }
+        } else {
+            sysprop::get_prop("vendor.r8q.modem.imei1").unwrap_or_default()
+        };
+        (imei, svn)
+    }
+}
+
 impl RadioModemShared {
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioModemShared>>,
@@ -62,8 +96,12 @@ impl RadioModemShared {
             let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
             if let Ok(sim_path) = sim_path {
-                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
+                if sim_path.as_str() != "/" {
+                    shared.sim_proxy =
+                        Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
+                }
             }
+            shared.secondary_slot = false;
             shared.modem_bound = true;
         }
         /* Register listeners */
@@ -134,9 +172,23 @@ impl RadioModemShared {
         Ok(())
     }
 
+    pub(crate) fn bind_secondary(
+        shared_in: &Arc<RwLock<RadioModemShared>>,
+        modem_proxy: &ModemProxy<'static>,
+    ) -> Result<(), Error> {
+        let mut shared = block_on(shared_in.write());
+        shared.modem_proxy = Some(modem_proxy.clone());
+        shared.sim_proxy = None;
+        shared.secondary_slot = true;
+        shared.modem_bound = true;
+        block_on(shared.notify_framework())?;
+        Ok(())
+    }
+
     pub(crate) fn unbind(shared_in: &Arc<RwLock<RadioModemShared>>) -> Result<(), Error> {
         let mut shared = block_on(shared_in.write());
         shared.modem_bound = false;
+        shared.secondary_slot = false;
         shared.modem_proxy = None;
         shared.sim_proxy = None;
         Ok(())
@@ -151,6 +203,10 @@ impl RadioModemShared {
             return Ok(());
         }
         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
+        if self.secondary_slot {
+            ind.radioStateChanged(RadioIndicationType::UNSOLICITED, RadioState::OFF)?;
+            return Ok(());
+        }
         let state = self.modem_proxy.as_ref().ok_or(Error::noneopt())?.state().await?;
         let enabled = state >= mm_modem_state::ENABLED;
         ind.radioStateChanged(
@@ -200,16 +256,8 @@ impl IRadioModemAsyncServer for RadioModem {
     }
     async fn getDeviceIdentity(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
-        if shared!(&self).sim_proxy.is_none() {
-            return okay!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
-        }
-        let imei: Result<String, Error> = async {
-            let shared = shared!(&self);
-            let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-            Ok(sim_proxy.sim_identifier().await?)
-        }.await;
-        let imei = imei?;
-        okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), "00", "00", "00")
+        let (imei, svn) = self.resolve_imei().await;
+        okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), svn.as_str(), "", "")
     }
 
     async fn getHardwareConfig(&self, serial: i32) -> binder::Result<()> {
@@ -313,12 +361,16 @@ impl IRadioModemAsyncServer for RadioModem {
         _preferred_for_emergency_call: bool,
     ) -> binder::Result<()> {
         // Record desired power state even if modem is momentarily unbound during SIM PIN reprobe
-        {
+        let is_secondary = {
             let mut shared = sharedmut!(&self);
             shared.desired_power_on = power_on;
-        }
+            shared.secondary_slot
+        };
         entry_check!(&self, serial, setRadioPowerResponse);
         info!("RadioModem: setRadioPower: {}", power_on);
+        if is_secondary {
+            return okay!(&self, serial, setRadioPowerResponse);
+        }
 
         let shared = self.shared.clone();
         spawn(async move {
@@ -353,7 +405,7 @@ impl IRadioModemAsyncServer for RadioModem {
         shared.ril_connected_sent = false;
 
         shared.radio_capability = RadioCapability {
-            logicalModemUuid: "com.mm-radio.lm0".to_string(),
+            logicalModemUuid: format!("com.mm-radio.lm{}", shared.slot_index),
             phase: PHASE_CONFIGURED,
             raf: RadioAccessFamily::GSM.0
                 | RadioAccessFamily::GPRS.0
@@ -379,13 +431,10 @@ impl IRadioModemAsyncServer for RadioModem {
             ImeiInfo, ImeiType::ImeiType,
         };
         entry_check!(&self, serial, getImeiResponse, None);
-        let shared = shared!(&self);
-        let imei = if let Some(mp) = &shared.modem_proxy {
-            mp.equipment_identifier().await.unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let info = ImeiInfo { r#type: ImeiType::PRIMARY, imei, svn: "01".to_string() };
+        let secondary = shared!(&self).secondary_slot;
+        let (imei, svn) = self.resolve_imei().await;
+        let imei_type = if secondary { ImeiType::SECONDARY } else { ImeiType::PRIMARY };
+        let info = ImeiInfo { r#type: imei_type, imei, svn };
         okay!(&self, serial, getImeiResponse, Some(&info))
     }
 }

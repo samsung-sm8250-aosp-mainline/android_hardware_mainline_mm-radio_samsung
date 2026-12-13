@@ -7,7 +7,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,7 +22,7 @@ use crate::{
         radio_sim::{RadioSim, RadioSimShared},
         radio_voice::{RadioVoice, RadioVoiceShared},
     },
-    utils::error::Error,
+    utils::{error::Error, sysprop::is_dsds},
 };
 use android_hardware_radio_data::aidl::android::hardware::radio::data::IRadioData::*;
 use android_hardware_radio_messaging::aidl::android::hardware::radio::messaging::IRadioMessaging::*;
@@ -64,17 +64,18 @@ struct FrontendBinding {
     radio_voice_shared: Arc<RwLock<RadioVoiceShared>>,
 
     modem_path: RefCell<Option<String>>,
+    secondary_modem_path: RefCell<Option<String>>,
 }
 
 pub struct RadioHalManager {
     objects: Mutex<Vec<String>>,
-    frontends: Mutex<HashMap<String /*slot*/, FrontendBinding>>,
+    frontends: Mutex<BTreeMap<String /*slot*/, FrontendBinding>>,
 }
 
 pub(crate) fn create_radio_hal_manager() -> Result<Arc<RadioHalManager>, Error> {
     let rhm = Arc::new(RadioHalManager {
         objects: Mutex::new(Vec::new()),
-        frontends: Mutex::new(HashMap::new()),
+        frontends: Mutex::new(BTreeMap::new()),
     });
 
     Ok(rhm)
@@ -87,11 +88,16 @@ pub(crate) struct Callbacks {
 }
 
 pub(crate) fn register_frontend_element(rhm: &RadioHalManager, name: &str) -> Result<(), Error> {
+    let slot_index = name
+        .strip_prefix("slot")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.saturating_sub(1))
+        .unwrap_or(0);
     let rd = RadioData::default();
     let rm: RadioMessaging = Default::default();
-    let rmdm: RadioModem = Default::default();
+    let rmdm = RadioModem::new(slot_index);
     let rn: RadioNetwork = Default::default();
-    let rs: RadioSim = Default::default();
+    let rs = RadioSim::new(slot_index);
     let rv: RadioVoice = Default::default();
 
     let feb = FrontendBinding {
@@ -103,6 +109,7 @@ pub(crate) fn register_frontend_element(rhm: &RadioHalManager, name: &str) -> Re
         radio_voice_shared: rv.shared.clone(),
 
         modem_path: RefCell::new(None),
+        secondary_modem_path: RefCell::new(None),
     };
 
     add_binder_service!(rd, RadioData, name)?;
@@ -122,8 +129,12 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
         modem_added: |connection, rhm, path: &str| -> Result<(), Error> {
             info!("Adding modem: {}", path);
             let frontends = rhm.frontends.lock().map_err(|_| Error::poisoned())?;
-            /* Search for free slot */
-            let slot = frontends.iter().find(|(_, feb)| feb.modem_path.borrow().is_none());
+            /* Search for free slot in deterministic order (slot1, slot2, ...) */
+            let slot = frontends
+                .iter()
+                .find(|(_, feb)| {
+                    feb.modem_path.borrow().is_none() && feb.secondary_modem_path.borrow().is_none()
+                });
 
             let (slot, feb) =
                 slot.ok_or(Error::new(format!("No free slot for modem: {path}").as_str()))?;
@@ -142,11 +153,41 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
             RadioSimShared::bind(&feb.radio_sim_shared, &modem_proxy)?;
             RadioVoiceShared::bind(&feb.radio_voice_shared, &modem_proxy)?;
             info!("Modem \"{}\" bound to slot \"{}\"", path, slot);
+
+            let sim_slots_cnt = block_on(modem_proxy.sim_slots()).map(|v| v.len()).unwrap_or(0);
+            if slot == "slot1" && (is_dsds() || sim_slots_cnt >= 2) {
+                if let Some(feb2) = frontends.get("slot2") {
+                    if feb2.modem_path.borrow().is_none() {
+                        feb2.secondary_modem_path.swap(&RefCell::new(Some(path.to_string())));
+                        RadioModemShared::bind_secondary(&feb2.radio_modem_shared, &modem_proxy)?;
+                        RadioSimShared::bind_absent(&feb2.radio_sim_shared)?;
+                        info!("Modem \"{}\" bound as secondary identity to slot \"slot2\"", path);
+                    }
+                }
+            }
             Ok(())
         },
         modem_removed: |rhm, path| -> Result<(), Error> {
             info!("Removing modem \"{}\"", path);
             let frontends = rhm.frontends.lock().map_err(|_| Error::poisoned())?;
+
+            for (sec_slot, sec_feb) in frontends.iter() {
+                let is_sec = sec_feb
+                    .secondary_modem_path
+                    .borrow()
+                    .as_deref()
+                    .map(|fp| fp == path)
+                    .unwrap_or(false);
+                if is_sec {
+                    RadioModemShared::unbind(&sec_feb.radio_modem_shared)?;
+                    RadioSimShared::unbind(&sec_feb.radio_sim_shared)?;
+                    sec_feb.secondary_modem_path.swap(&RefCell::new(None));
+                    info!(
+                        "Modem \"{}\" unbound secondary identity from slot \"{}\"",
+                        path, sec_slot
+                    );
+                }
+            }
 
             let feb = frontends.iter().find(|(_, feb)| {
                 if let Some(fp) = feb.modem_path.borrow().as_deref() {

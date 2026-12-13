@@ -18,6 +18,7 @@ use crate::{
 use android_hardware_radio::aidl::android::hardware::radio::{
     RadioError::RadioError, RadioIndicationType::RadioIndicationType,
 };
+use android_hardware_radio_config::aidl::android::hardware::radio::config::SlotPortMapping::SlotPortMapping;
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
     AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
     CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
@@ -37,6 +38,7 @@ use super::fake_icc_profile;
 #[derive(Default)]
 pub struct RadioSimShared {
     modem_bound: bool,
+    slot_index: i32,
     response: Option<binder::Strong<dyn IRadioSimResponse>>,
     indication: Option<binder::Strong<dyn IRadioSimIndication>>,
 
@@ -53,6 +55,17 @@ pub struct RadioSim {
     pub shared: Arc<RwLock<RadioSimShared>>,
 }
 
+impl RadioSim {
+    pub fn new(slot_index: usize) -> Self {
+        Self {
+            shared: Arc::new(RwLock::new(RadioSimShared {
+                slot_index: slot_index as i32,
+                ..Default::default()
+            })),
+        }
+    }
+}
+
 impl RadioSimShared {
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioSimShared>>,
@@ -66,13 +79,30 @@ impl RadioSimShared {
             let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
             if let Ok(sim_path) = sim_path {
-                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
+                if sim_path.as_str() != "/" {
+                    shared.sim_proxy =
+                        Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
+                }
             }
         }
         /* Notify framework */
         {
             let shared = block_on(shared_in.read());
             shared.notify_framework()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_absent(shared_in: &Arc<RwLock<RadioSimShared>>) -> Result<(), Error> {
+        {
+            let mut shared = block_on(shared_in.write());
+            shared.modem_bound = true;
+            shared.modem_proxy = None;
+            shared.sim_proxy = None;
+        }
+        let shared = block_on(shared_in.read());
+        if let Some(ind) = shared.indication.as_ref() {
+            ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
         }
         Ok(())
     }
@@ -156,6 +186,20 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn getIccCardStatus(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getIccCardStatusResponse, &def());
 
+        let slot_index = shared!(&self).slot_index;
+        if shared!(&self).sim_proxy.is_none() {
+            let cs = CardStatus {
+                cardState: STATE_ABSENT,
+                universalPinState: PinState::UNKNOWN,
+                gsmUmtsSubscriptionAppIndex: -1,
+                cdmaSubscriptionAppIndex: -1,
+                imsSubscriptionAppIndex: -1,
+                slotMap: SlotPortMapping { physicalSlotId: slot_index, portId: 0 },
+                ..Default::default()
+            };
+            return okay!(&self, serial, getIccCardStatusResponse, &cs);
+        }
+
         let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
@@ -177,10 +221,11 @@ impl IRadioSimAsyncServer for RadioSim {
                     }
                 }
             };
+            let active = sim_proxy.active().await?;
             Ok(CardStatus {
-                cardState: if sim_proxy.active().await? { STATE_PRESENT } else { STATE_ABSENT },
+                cardState: if active { STATE_PRESENT } else { STATE_ABSENT },
                 universalPinState: PinState::UNKNOWN,
-                applications: if shared.card_power_state == CardPowerState::POWER_UP {
+                applications: if active && shared.card_power_state == CardPowerState::POWER_UP {
                     vec![AppStatus {
                         appType: APP_TYPE_USIM,
                         appState: app_state,
@@ -191,11 +236,12 @@ impl IRadioSimAsyncServer for RadioSim {
                 } else {
                     vec![]
                 },
-                gsmUmtsSubscriptionAppIndex: 0,
+                gsmUmtsSubscriptionAppIndex: if active { 0 } else { -1 },
                 cdmaSubscriptionAppIndex: -1,
                 imsSubscriptionAppIndex: -1,
                 iccid: sim_proxy.sim_identifier().await?.to_string(),
                 eid: sim_proxy.eid().await?,
+                slotMap: SlotPortMapping { physicalSlotId: shared.slot_index, portId: 0 },
                 ..Default::default()
             })
         }.await;
@@ -450,6 +496,11 @@ impl IRadioSimAsyncServer for RadioSim {
         shared.uiccapp_enabled = true;
         shared.card_power_state = CardPowerState::POWER_UP;
         shared.notify_framework()?;
+        if shared.modem_bound && shared.sim_proxy.is_none() {
+            if let Some(ind) = shared.indication.as_ref() {
+                ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
+            }
+        }
 
         Ok(())
     }

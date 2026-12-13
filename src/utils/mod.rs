@@ -11,3 +11,4 @@ pub(crate) mod iradio;
 pub(crate) mod pdu_helpers;
 pub(crate) mod sms_deliver_encode;
 pub(crate) mod sms_submit_decode;
+pub(crate) mod sysprop;
