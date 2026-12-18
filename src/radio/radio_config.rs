@@ -34,12 +34,30 @@ pub struct RadioConfigShared {
     indication: Option<binder::Strong<dyn IRadioConfigIndication>>,
 
     slot_status: Vec<SimSlotStatus>,
+    secondary_iccid: Option<String>,
     slot_mapping: Vec<SlotPortMapping>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RadioConfig {
     shared: Arc<RwLock<RadioConfigShared>>,
+}
+
+impl RadioConfig {
+    pub(crate) fn set_secondary_card(&self, iccid: Option<String>) {
+        let mut shared = crate::utils::binder_async::block_on(self.shared.write());
+        shared.secondary_iccid = iccid.clone();
+        if let Some(slot) = shared.slot_status.get_mut(1) {
+            slot.cardState = if iccid.is_some() { STATE_PRESENT } else { STATE_ABSENT };
+            slot.portInfo[0].iccId = iccid.unwrap_or_default();
+            let indication = shared.indication.clone();
+            let slots = shared.slot_status.clone();
+            drop(shared);
+            if let Some(ind) = indication {
+                let _ = ind.simSlotsStatusChanged(RadioIndicationType::UNSOLICITED, &slots);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -112,9 +130,9 @@ impl IRadioConfigAsyncServer for RadioConfig {
         }];
         if is_dsds() {
             slots.push(SimSlotStatus {
-                cardState: STATE_ABSENT,
+                cardState: if shared.secondary_iccid.is_some() { STATE_PRESENT } else { STATE_ABSENT },
                 portInfo: vec![SimPortInfo {
-                    iccId: String::new(),
+                    iccId: shared.secondary_iccid.clone().unwrap_or_default(),
                     logicalSlotId: 1,
                     portActive: true,
                 }],

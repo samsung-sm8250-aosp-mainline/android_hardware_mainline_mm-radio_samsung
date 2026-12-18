@@ -68,12 +68,14 @@ struct FrontendBinding {
 }
 
 pub struct RadioHalManager {
+    pub(crate) config: crate::radio::radio_config::RadioConfig,
     objects: Mutex<Vec<String>>,
     frontends: Mutex<BTreeMap<String /*slot*/, FrontendBinding>>,
 }
 
 pub(crate) fn create_radio_hal_manager() -> Result<Arc<RadioHalManager>, Error> {
     let rhm = Arc::new(RadioHalManager {
+        config: Default::default(),
         objects: Mutex::new(Vec::new()),
         frontends: Mutex::new(BTreeMap::new()),
     });
@@ -160,7 +162,8 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                     if feb2.modem_path.borrow().is_none() {
                         feb2.secondary_modem_path.swap(&RefCell::new(Some(path.to_string())));
                         RadioModemShared::bind_secondary(&feb2.radio_modem_shared, &modem_proxy)?;
-                        RadioSimShared::bind_absent(&feb2.radio_sim_shared)?;
+                        let iccid = RadioSimShared::bind_secondary(&feb2.radio_sim_shared, &modem_proxy)?;
+                        rhm.config.set_secondary_card(iccid);
                         info!("Modem \"{}\" bound as secondary identity to slot \"slot2\"", path);
                     }
                 }
@@ -181,6 +184,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                 if is_sec {
                     RadioModemShared::unbind(&sec_feb.radio_modem_shared)?;
                     RadioSimShared::unbind(&sec_feb.radio_sim_shared)?;
+                    rhm.config.set_secondary_card(None);
                     sec_feb.secondary_modem_path.swap(&RefCell::new(None));
                     info!(
                         "Modem \"{}\" unbound secondary identity from slot \"{}\"",

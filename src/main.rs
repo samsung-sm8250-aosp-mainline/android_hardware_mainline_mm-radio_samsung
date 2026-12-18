@@ -57,7 +57,7 @@ fn main() {
 
         let rhm = create_radio_hal_manager()?;
 
-        radio_hal_manager::add_binder_service!(RadioConfig::default(), RadioConfig, "default")?;
+        radio_hal_manager::add_binder_service!(rhm.config.clone(), RadioConfig, "default")?;
         const MAX_SLOT: usize = 3;
         const FIRST_SLOT: usize = 1;
         let mut slots_registered = 0;
