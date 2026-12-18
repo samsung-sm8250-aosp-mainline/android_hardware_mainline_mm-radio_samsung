@@ -169,7 +169,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
             RadioNetworkShared::bind(&feb.radio_network_shared, &modem_proxy)?;
             let iccid = RadioSimShared::bind(&feb.radio_sim_shared, &modem_proxy)?;
             RadioVoiceShared::bind(&feb.radio_voice_shared, &modem_proxy)?;
-            rhm.config.set_card(slot_index, iccid);
+            rhm.config.set_card(slot_index, iccid, true);
             info!("Modem \"{}\" bound to slot \"{}\"", path, slot);
 
             let sim_slots_cnt = block_on(modem_proxy.sim_slots()).map(|v| v.len()).unwrap_or(0);
@@ -180,7 +180,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                         feb2.secondary_modem_path.swap(&RefCell::new(Some(path.to_string())));
                         RadioModemShared::bind_secondary(&feb2.radio_modem_shared, &modem_proxy)?;
                         let iccid = RadioSimShared::bind_secondary(&feb2.radio_sim_shared, &modem_proxy)?;
-                        rhm.config.set_card(1 - slot_index.min(1), iccid);
+                        rhm.config.set_card(1 - slot_index.min(1), iccid, true);
                         info!("Modem \"{}\" bound as secondary identity to slot \"{}\"", path, other);
                     }
                 }
@@ -206,7 +206,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                         .and_then(|n| n.parse::<usize>().ok())
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(1);
-                    rhm.config.set_card(sec_index, None);
+                    rhm.config.set_card(sec_index, None, false);
                     sec_feb.secondary_modem_path.swap(&RefCell::new(None));
                     info!(
                         "Modem \"{}\" unbound secondary identity from slot \"{}\"",

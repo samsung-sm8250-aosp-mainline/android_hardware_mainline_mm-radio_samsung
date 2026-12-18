@@ -44,8 +44,17 @@ pub struct RadioConfig {
 }
 
 impl RadioConfig {
-    pub(crate) fn set_card(&self, slot_index: usize, iccid: Option<String>) {
+    pub(crate) fn set_card(&self, slot_index: usize, iccid: Option<String>, definitive: bool) {
         let mut shared = crate::utils::binder_async::block_on(self.shared.write());
+        if iccid.is_none() && !definitive {
+            /* Modem reprobe/unbind is transient: keep the last known card
+             * present instead of flapping to ABSENT, which Android treats
+             * as physical SIM removal. A later definitive bind with no
+             * card still clears it. */
+            if shared.slot_iccids.get(slot_index).is_some_and(|i| i.is_some()) {
+                return;
+            }
+        }
         if let Some(stored) = shared.slot_iccids.get_mut(slot_index) {
             *stored = iccid.clone();
         }

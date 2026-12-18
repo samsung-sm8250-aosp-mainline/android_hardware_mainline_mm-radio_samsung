@@ -102,12 +102,15 @@ impl RadioSimShared {
         shared_in: &Arc<RwLock<RadioSimShared>>,
         modem: &ModemProxy<'static>,
     ) -> Result<Option<String>, Error> {
-        let (sim_proxy, iccid) = block_on(async {
+        let (sim_proxy, iccid, definitive_absent) = block_on(async {
             let mut found = None;
+            let mut definitive_absent = false;
             if let Ok(primary) = modem.sim().await {
                 if primary.as_str() != "/" {
                     if let Ok(slots) = modem.sim_slots().await {
                         if slots.len() == 2 && slots.contains(&primary) {
+                            definitive_absent =
+                                !slots.iter().any(|p| p.as_str() != "/" && p != &primary);
                             if let Some(path) =
                                 slots.into_iter().find(|p| p.as_str() != "/" && p != &primary)
                             {
@@ -129,8 +132,8 @@ impl RadioSimShared {
                 }
             }
             match found {
-                Some((sim, iccid)) => (Some(sim), iccid),
-                None => (None, None),
+                Some((sim, iccid)) => (Some(sim), iccid, false),
+                None => (None, None, definitive_absent),
             }
         });
         {
@@ -138,12 +141,18 @@ impl RadioSimShared {
             shared.modem_bound = true;
             shared.modem_proxy = None;
             shared.sim_proxy = sim_proxy;
-            shared.secondary_iccid = iccid.clone();
+            /* Slot status can be incomplete while the modem is still
+             * being discovered; only a definitive empty slot clears the
+             * last known secondary card. */
+            if iccid.is_some() || definitive_absent {
+                shared.secondary_iccid = iccid.clone();
+            }
         }
-        {
+        let iccid = {
             let shared = block_on(shared_in.read());
             shared.notify_framework()?;
-        }
+            iccid.or_else(|| shared.secondary_iccid.clone())
+        };
         Ok(iccid)
     }
 
@@ -153,10 +162,15 @@ impl RadioSimShared {
             shared.modem_proxy = None;
             shared.sim_proxy = None;
             shared.modem_bound = false;
-            shared.secondary_iccid = None;
+            /* Keep secondary_iccid across reprobe: clearing it here
+             * flaps the slot to ABSENT and Android reports the SIM as
+             * removed. bind_secondary clears it on a definitive
+             * empty slot. */
         }
         let shared = block_on(shared_in.read());
-        shared.notify_framework()?;
+        if shared.secondary_iccid.is_none() {
+            shared.notify_framework()?;
+        }
         Ok(())
     }
 
