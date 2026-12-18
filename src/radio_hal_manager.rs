@@ -69,14 +69,12 @@ struct FrontendBinding {
 
 pub struct RadioHalManager {
     pub(crate) config: crate::radio::radio_config::RadioConfig,
-    objects: Mutex<Vec<String>>,
     frontends: Mutex<BTreeMap<String /*slot*/, FrontendBinding>>,
 }
 
 pub(crate) fn create_radio_hal_manager() -> Result<Arc<RadioHalManager>, Error> {
     let rhm = Arc::new(RadioHalManager {
         config: Default::default(),
-        objects: Mutex::new(Vec::new()),
         frontends: Mutex::new(BTreeMap::new()),
     });
 
@@ -220,89 +218,75 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_modem(path: &str) -> bool {
+    path.strip_prefix("/org/freedesktop/ModemManager1/Modem/")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+}
+
 fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Result<(), Error> {
     let rhm = rhmarg.clone();
 
     spawn(async move {
         loop {
+            let mut bound = Vec::<String>::new();
             let result: Result<(), Error> = async {
-                let connection = block_on(zbus::Connection::system())?;
-
-                let omproxy = block_on(
-                    ObjectManagerProxy::builder(&connection)
-                        .destination("org.freedesktop.ModemManager1")
-                        .path("/org/freedesktop/ModemManager1")
-                        .build(),
-                )?;
-
-                let mo = block_on(omproxy.get_managed_objects())?;
-                for (path, _) in mo {
-                    let result = (cbks.modem_added)(&connection, &rhm, &path);
-                    if let Err(e) = result {
-                        e.log();
-                        continue;
-                    }
-                    rhm.objects.lock().map_err(|_| Error::poisoned())?.push(path.to_string());
-                }
-
-                let omproxy = omproxy.clone();
-                let added = block_on(omproxy.receive_interfaces_added())?;
-                let removed = block_on(omproxy.receive_interfaces_removed())?;
-                let mut added = added;
-                let mut removed = removed;
+                let connection = zbus::Connection::system().await?;
+                let omproxy = ObjectManagerProxy::builder(&connection)
+                    .destination("org.freedesktop.ModemManager1")
+                    .path("/org/freedesktop/ModemManager1")
+                    .build()
+                    .await?;
+                let mut added = omproxy.receive_interfaces_added().await?;
+                let mut removed = omproxy.receive_interfaces_removed().await?;
                 loop {
-                    select! {
-                        e = added.next().fuse() => {
-                            let e = e.ok_or(Error::noneopt())?;
-                            let path = e.args()?.object_path;
-                            let mut objects = rhm.objects.lock().map_err(|_| Error::poisoned())?;
-                            let index = objects.iter().position(|x| x == &path.to_string());
-                            if index.is_some() {
-                                let result = (cbks.modem_removed)(&rhm, &path);
-                                if let Err(e) = result {
-                                    e.log();
-                                    continue;
-                                }
-                            }
-                            let result = (cbks.modem_added)(&connection, &rhm, &path);
-                            if let Err(e) = result {
-                                e.log();
-                                continue;
-                            }
-                            if index.is_none() {
-                                objects.push(path.to_string());
-                            }
-                        },
-                        e = removed.next().fuse() => {
-                            let e = e.ok_or(Error::noneopt())?;
-                            let path = e.args()?.object_path;
-                            let result = (cbks.modem_removed)(&rhm, &path);
-                            if let Err(e) = result {
-                                e.log();
-                                continue;
-                            }
-                            let mut objects = rhm.objects.lock().map_err(|_| Error::poisoned())?;
-                            let index = objects.iter().position(|x| x == path.as_str());
-                            if let Some(index) = index {
-                                objects.remove(index);
-                            }
+                    let objects = omproxy.get_managed_objects().await?;
+                    let mut paths: Vec<String> = objects.keys()
+                        .filter(|path| is_modem(path.as_str()))
+                        .map(|path| path.to_string())
+                        .collect();
+                    paths.sort();
+                    for path in &bound {
+                        if !paths.contains(path) {
+                            (cbks.modem_removed)(&rhm, path)?;
                         }
-                        complete => {
-                            info!("Complete");
+                    }
+                    bound.retain(|path| paths.contains(path));
+                    for path in paths {
+                        if bound.contains(&path) {
+                            continue;
+                        }
+                        if let Err(err) = (cbks.modem_added)(&connection, &rhm, &path) {
+                            let _ = (cbks.modem_removed)(&rhm, &path);
+                            return Err(err);
+                        }
+                        bound.push(path);
+                    }
+                    loop {
+                        let changed = select! {
+                            e = added.next().fuse() => {
+                                let e = e.ok_or(Error::noneopt())?;
+                                is_modem(e.args()?.object_path.as_str())
+                            },
+                            e = removed.next().fuse() => {
+                                let e = e.ok_or(Error::noneopt())?;
+                                is_modem(e.args()?.object_path.as_str())
+                            },
+                        };
+                        if changed {
                             break;
-                        },
-                    };
+                        }
+                    }
                 }
-            
-                Ok(())
             }.await;
+            for path in bound {
+                if let Err(err) = (cbks.modem_removed)(&rhm, &path) {
+                    err.log();
+                }
+            }
             if let Err(err) = result {
                 err.log();
-                info!("Failed to subscribe to modemmanager events. Retry in 10s.");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            };
-            break;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
 
