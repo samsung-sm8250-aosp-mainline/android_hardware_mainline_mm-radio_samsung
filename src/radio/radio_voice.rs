@@ -243,7 +243,7 @@ impl RadioVoiceShared {
 
     async fn find_call(&self, mm_state: i32) -> Option<&Call> {
         for c in self.calls.values() {
-            if c.proxy.state().await.ok()? == mm_state {
+            if c.proxy.state().await.ok() == Some(mm_state) {
                 return Some(c);
             }
         }
@@ -466,11 +466,11 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         /* "Send UDUB (user determined user busy) to ringing or waiting call answer)" */
         let result: Result<(), Error> = async {
             let shared = shared!(&self);
-            let call = shared.find_call(VoiceCall::STATE_INCOMING).await;
+            let call = shared.find_call(mm_call_state::RINGING_IN).await;
             if let Some(call) = call {
                 call.proxy.hangup().await?;
             }
-            let call = shared.find_call(VoiceCall::STATE_WAITING).await;
+            let call = shared.find_call(mm_call_state::WAITING).await;
             if let Some(call) = call {
                 call.proxy.hangup().await?;
             }
@@ -500,7 +500,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         let result: Result<(), Error> = async {
             let shared = shared!(&self);
             shared
-                .find_call(VoiceCall::STATE_ACTIVE)
+                .find_call(mm_call_state::ACTIVE)
                 .await
                 .ok_or(Error::noneopt())?
                 .proxy
@@ -598,7 +598,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         entry_check!(&self, serial, startDtmfResponse);
         let result: Result<(), Error> = async {
             let shared = shared!(&self);
-            let call = shared.find_call(VoiceCall::STATE_ACTIVE).await.ok_or(Error::noneopt())?;
+            let call = shared.find_call(mm_call_state::ACTIVE).await.ok_or(Error::noneopt())?;
             call.proxy.send_dtmf(s).await?;
         
                 Ok(())
