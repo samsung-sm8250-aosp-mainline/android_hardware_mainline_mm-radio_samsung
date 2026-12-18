@@ -128,41 +128,60 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
     let cbks = Callbacks {
         modem_added: |connection, rhm, path: &str| -> Result<(), Error> {
             info!("Adding modem: {}", path);
-            let frontends = rhm.frontends.lock().map_err(|_| Error::poisoned())?;
-            /* Search for free slot in deterministic order (slot1, slot2, ...) */
-            let slot = frontends
-                .iter()
-                .find(|(_, feb)| {
-                    feb.modem_path.borrow().is_none() && feb.secondary_modem_path.borrow().is_none()
-                });
-
-            let (slot, feb) =
-                slot.ok_or(Error::new(format!("No free slot for modem: {path}").as_str()))?;
-
-            feb.modem_path.swap(&RefCell::new(Some(path.to_string())));
-
             let modem_proxy = {
                 let builder = ModemProxy::builder(connection);
                 block_on(builder.path(path.to_string()).build())?
             };
+            /* Multi SIM Single Standby: the modem serves the primary SIM
+             * slot; bind it to that slot's frontend so identities stay on
+             * their physical slots across SIM switches. */
+            let primary_slot = block_on(modem_proxy.primary_sim_slot()).unwrap_or(0);
+            let frontends = rhm.frontends.lock().map_err(|_| Error::poisoned())?;
+            let wanted = format!("slot{}", primary_slot.max(1));
+            let slot = frontends
+                .iter()
+                .find(|(name, feb)| {
+                    **name == wanted
+                        && feb.modem_path.borrow().is_none()
+                        && feb.secondary_modem_path.borrow().is_none()
+                })
+                .or_else(|| {
+                    frontends.iter().find(|(_, feb)| {
+                        feb.modem_path.borrow().is_none()
+                            && feb.secondary_modem_path.borrow().is_none()
+                    })
+                });
+
+            let (slot, feb) =
+                slot.ok_or(Error::new(format!("No free slot for modem: {path}").as_str()))?;
+            let slot = slot.clone();
+            let slot_index = slot
+                .strip_prefix("slot")
+                .and_then(|n| n.parse::<usize>().ok())
+                .map(|n| n.saturating_sub(1))
+                .unwrap_or(0);
+
+            feb.modem_path.swap(&RefCell::new(Some(path.to_string())));
 
             RadioDataShared::bind(&feb.radio_data_shared, &modem_proxy)?;
             RadioMessagingShared::bind(&feb.radio_messaging_shared, &modem_proxy)?;
             RadioModemShared::bind(&feb.radio_modem_shared, &modem_proxy)?;
             RadioNetworkShared::bind(&feb.radio_network_shared, &modem_proxy)?;
-            RadioSimShared::bind(&feb.radio_sim_shared, &modem_proxy)?;
+            let iccid = RadioSimShared::bind(&feb.radio_sim_shared, &modem_proxy)?;
             RadioVoiceShared::bind(&feb.radio_voice_shared, &modem_proxy)?;
+            rhm.config.set_card(slot_index, iccid);
             info!("Modem \"{}\" bound to slot \"{}\"", path, slot);
 
             let sim_slots_cnt = block_on(modem_proxy.sim_slots()).map(|v| v.len()).unwrap_or(0);
-            if slot == "slot1" && (is_dsds() || sim_slots_cnt >= 2) {
-                if let Some(feb2) = frontends.get("slot2") {
+            if is_dsds() || sim_slots_cnt >= 2 {
+                let other = if slot == "slot1" { "slot2" } else { "slot1" };
+                if let Some(feb2) = frontends.get(other) {
                     if feb2.modem_path.borrow().is_none() {
                         feb2.secondary_modem_path.swap(&RefCell::new(Some(path.to_string())));
                         RadioModemShared::bind_secondary(&feb2.radio_modem_shared, &modem_proxy)?;
                         let iccid = RadioSimShared::bind_secondary(&feb2.radio_sim_shared, &modem_proxy)?;
-                        rhm.config.set_secondary_card(iccid);
-                        info!("Modem \"{}\" bound as secondary identity to slot \"slot2\"", path);
+                        rhm.config.set_card(1 - slot_index.min(1), iccid);
+                        info!("Modem \"{}\" bound as secondary identity to slot \"{}\"", path, other);
                     }
                 }
             }
@@ -182,7 +201,12 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                 if is_sec {
                     RadioModemShared::unbind(&sec_feb.radio_modem_shared)?;
                     RadioSimShared::unbind(&sec_feb.radio_sim_shared)?;
-                    rhm.config.set_secondary_card(None);
+                    let sec_index = sec_slot
+                        .strip_prefix("slot")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .map(|n| n.saturating_sub(1))
+                        .unwrap_or(1);
+                    rhm.config.set_card(sec_index, None);
                     sec_feb.secondary_modem_path.swap(&RefCell::new(None));
                     info!(
                         "Modem \"{}\" unbound secondary identity from slot \"{}\"",

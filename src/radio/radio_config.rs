@@ -34,7 +34,7 @@ pub struct RadioConfigShared {
     indication: Option<binder::Strong<dyn IRadioConfigIndication>>,
 
     slot_status: Vec<SimSlotStatus>,
-    secondary_iccid: Option<String>,
+    slot_iccids: [Option<String>; 2],
     slot_mapping: Vec<SlotPortMapping>,
 }
 
@@ -44,10 +44,12 @@ pub struct RadioConfig {
 }
 
 impl RadioConfig {
-    pub(crate) fn set_secondary_card(&self, iccid: Option<String>) {
+    pub(crate) fn set_card(&self, slot_index: usize, iccid: Option<String>) {
         let mut shared = crate::utils::binder_async::block_on(self.shared.write());
-        shared.secondary_iccid = iccid.clone();
-        if let Some(slot) = shared.slot_status.get_mut(1) {
+        if let Some(stored) = shared.slot_iccids.get_mut(slot_index) {
+            *stored = iccid.clone();
+        }
+        if let Some(slot) = shared.slot_status.get_mut(slot_index) {
             slot.cardState = if iccid.is_some() { STATE_PRESENT } else { STATE_ABSENT };
             slot.portInfo[0].iccId = iccid.unwrap_or_default();
             let indication = shared.indication.clone();
@@ -122,7 +124,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
         let mut slots = vec![SimSlotStatus {
             cardState: STATE_PRESENT,
             portInfo: vec![SimPortInfo {
-                iccId: String::new(),
+                iccId: shared.slot_iccids[0].clone().unwrap_or_default(),
                 logicalSlotId: 0,
                 portActive: true,
             }],
@@ -130,9 +132,9 @@ impl IRadioConfigAsyncServer for RadioConfig {
         }];
         if is_dsds() {
             slots.push(SimSlotStatus {
-                cardState: if shared.secondary_iccid.is_some() { STATE_PRESENT } else { STATE_ABSENT },
+                cardState: if shared.slot_iccids[1].is_some() { STATE_PRESENT } else { STATE_ABSENT },
                 portInfo: vec![SimPortInfo {
-                    iccId: shared.secondary_iccid.clone().unwrap_or_default(),
+                    iccId: shared.slot_iccids[1].clone().unwrap_or_default(),
                     logicalSlotId: 1,
                     portActive: true,
                 }],

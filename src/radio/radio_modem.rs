@@ -369,6 +369,23 @@ impl IRadioModemAsyncServer for RadioModem {
         entry_check!(&self, serial, setRadioPowerResponse);
         info!("RadioModem: setRadioPower: {}", power_on);
         if is_secondary {
+            if power_on {
+                // Multi SIM Single Standby: powering the secondary slot on
+                // makes it the primary SIM. ModemManager reprobes the modem
+                // and the HAL rebinds it to this slot.
+                let (mp, slot) = {
+                    let shared = shared!(&self);
+                    (shared.modem_proxy.clone(), shared.slot_index)
+                };
+                if let Some(mp) = mp {
+                    spawn(async move {
+                        info!("RadioModem: switching primary SIM to slot {}", slot + 1);
+                        if let Err(e) = mp.set_primary_sim_slot((slot + 1) as u32).await {
+                            info!("RadioModem: SIM switch failed: {:?}", e);
+                        }
+                    });
+                }
+            }
             return okay!(&self, serial, setRadioPowerResponse);
         }
 

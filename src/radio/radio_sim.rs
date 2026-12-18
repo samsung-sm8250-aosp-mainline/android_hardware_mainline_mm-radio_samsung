@@ -71,7 +71,7 @@ impl RadioSimShared {
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioSimShared>>,
         modem_proxy: &ModemProxy<'static>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<String>, Error> {
         /* Setup shared structure */
         {
             let mut shared = block_on(shared_in.write());
@@ -87,41 +87,62 @@ impl RadioSimShared {
                 }
             }
         }
-        /* Notify framework */
-        {
+        let iccid = {
             let shared = block_on(shared_in.read());
             shared.notify_framework()?;
-        }
-        Ok(())
+            shared.sim_proxy.clone()
+        };
+        let iccid = iccid.and_then(|sim| {
+            block_on(sim.sim_identifier()).ok().filter(|id| !id.is_empty())
+        });
+        Ok(iccid)
     }
 
     pub(crate) fn bind_secondary(
         shared_in: &Arc<RwLock<RadioSimShared>>,
         modem: &ModemProxy<'static>,
     ) -> Result<Option<String>, Error> {
-        let iccid = block_on(async {
-            let primary = modem.sim().await.ok()?;
-            if primary.as_str() == "/" {
-                return None;
+        let (sim_proxy, iccid) = block_on(async {
+            let mut found = None;
+            if let Ok(primary) = modem.sim().await {
+                if primary.as_str() != "/" {
+                    if let Ok(slots) = modem.sim_slots().await {
+                        if slots.len() == 2 && slots.contains(&primary) {
+                            if let Some(path) =
+                                slots.into_iter().find(|p| p.as_str() != "/" && p != &primary)
+                            {
+                                if let Ok(sim) = SimProxy::builder(modem.inner().connection())
+                                    .path(path)
+                                    .build()
+                                    .await
+                                {
+                                    let iccid = sim
+                                        .sim_identifier()
+                                        .await
+                                        .ok()
+                                        .filter(|id| !id.is_empty());
+                                    found = Some((sim, iccid));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let slots = modem.sim_slots().await.ok()?;
-            if slots.len() != 2 || !slots.contains(&primary) {
-                return None;
+            match found {
+                Some((sim, iccid)) => (Some(sim), iccid),
+                None => (None, None),
             }
-            let path = slots.into_iter().find(|p| p.as_str() != "/" && p != &primary)?;
-            let sim = SimProxy::builder(modem.inner().connection()).path(path).build().await.ok()?;
-            sim.sim_identifier().await.ok().filter(|id| !id.is_empty())
         });
         {
             let mut shared = block_on(shared_in.write());
             shared.modem_bound = true;
             shared.modem_proxy = None;
-            shared.sim_proxy = None;
+            shared.sim_proxy = sim_proxy;
             shared.secondary_iccid = iccid.clone();
         }
-        let indication = block_on(shared_in.read()).indication.clone();
-        if let Some(ind) = indication {
-            ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
+        {
+            let shared = block_on(shared_in.read());
+            shared.notify_framework()?;
         }
         Ok(iccid)
     }
@@ -140,7 +161,9 @@ impl RadioSimShared {
     }
 
     fn is_initialized(&self) -> bool {
-        self.response.is_some() && self.indication.is_some() && self.modem_proxy.is_some()
+        self.response.is_some()
+            && self.indication.is_some()
+            && (self.modem_proxy.is_some() || self.sim_proxy.is_some())
     }
 
     fn notify_framework(&self) -> Result<(), Error> {
@@ -206,22 +229,6 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn getIccCardStatus(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getIccCardStatusResponse, &def());
 
-        let slot_index = shared!(&self).slot_index;
-        if shared!(&self).sim_proxy.is_none() {
-            let iccid = shared!(&self).secondary_iccid.clone();
-            let cs = CardStatus {
-                cardState: if iccid.is_some() { STATE_PRESENT } else { STATE_ABSENT },
-                iccid: iccid.unwrap_or_default(),
-                universalPinState: PinState::UNKNOWN,
-                gsmUmtsSubscriptionAppIndex: -1,
-                cdmaSubscriptionAppIndex: -1,
-                imsSubscriptionAppIndex: -1,
-                slotMap: SlotPortMapping { physicalSlotId: slot_index, portId: 0 },
-                ..Default::default()
-            };
-            return okay!(&self, serial, getIccCardStatusResponse, &cs);
-        }
-
         let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
@@ -243,7 +250,8 @@ impl IRadioSimAsyncServer for RadioSim {
                     }
                 }
             };
-            let active = sim_proxy.active().await?;
+            let active = sim_proxy.active().await.unwrap_or(false)
+                || shared.secondary_iccid.is_some();
             Ok(CardStatus {
                 cardState: if active { STATE_PRESENT } else { STATE_ABSENT },
                 universalPinState: PinState::UNKNOWN,
@@ -518,7 +526,7 @@ impl IRadioSimAsyncServer for RadioSim {
         shared.uiccapp_enabled = true;
         shared.card_power_state = CardPowerState::POWER_UP;
         shared.notify_framework()?;
-        if shared.modem_bound && shared.sim_proxy.is_none() {
+        if shared.modem_bound && shared.modem_proxy.is_none() {
             if let Some(ind) = shared.indication.as_ref() {
                 ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
             }
