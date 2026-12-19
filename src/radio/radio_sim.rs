@@ -23,7 +23,7 @@ use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
     AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
     CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
     IccIo::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*, PinState::*,
-    SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*,
+    SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*, SimRefreshResult::*,
 };
 
 use crate::utils::binder_async::{block_on, spawn};
@@ -73,11 +73,11 @@ impl RadioSimShared {
         modem_proxy: &ModemProxy<'static>,
     ) -> Result<Option<String>, Error> {
         /* Setup shared structure */
-        {
+        let was_secondary = {
             let mut shared = block_on(shared_in.write());
             shared.modem_bound = true;
             shared.modem_proxy = Some(modem_proxy.clone());
-            shared.secondary_iccid = None;
+            let was_secondary = shared.secondary_iccid.take().is_some();
             let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
             if let Ok(sim_path) = sim_path {
@@ -86,10 +86,14 @@ impl RadioSimShared {
                         Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
                 }
             }
-        }
+            was_secondary
+        };
         let iccid = {
             let shared = block_on(shared_in.read());
             shared.notify_framework()?;
+            if was_secondary {
+                shared.notify_msisdn_refresh()?;
+            }
             shared.sim_proxy.clone()
         };
         let iccid = iccid.and_then(|sim| {
@@ -177,6 +181,23 @@ impl RadioSimShared {
         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
         ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
         ind.subscriptionStatusChanged(RadioIndicationType::UNSOLICITED, true)?;
+        Ok(())
+    }
+
+    /* READY->READY does not refetch SIM records; file-update does. */
+    fn notify_msisdn_refresh(&self) -> Result<(), Error> {
+        if !self.is_initialized() {
+            return Ok(());
+        }
+        let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
+        ind.simRefresh(
+            RadioIndicationType::UNSOLICITED,
+            &SimRefreshResult {
+                r#type: TYPE_SIM_FILE_UPDATE,
+                efId: fake_icc_profile::EF_MSISDN,
+                aid: String::new(),
+            },
+        )?;
         Ok(())
     }
 }
