@@ -308,8 +308,31 @@ impl IRadioSimAsyncServer for RadioSim {
 
     async fn iccIoForApp(&self, serial: i32, icc_io: &IccIo) -> binder::Result<()> {
         entry_check!(&self, serial, iccIoForAppResponse, &def());
-        let icc_resp = fake_icc_profile::get_default_sim_io(icc_io);
-        info!("ICC Response: {:?}", icc_resp);
+        /* Primary only: secondary must not report active SIM's number. */
+        let modem_proxy = {
+            let shared = shared!(&self);
+            shared.modem_proxy.clone()
+        };
+        let mut icc_resp = None;
+        if icc_io.fileId == fake_icc_profile::EF_MSISDN {
+            if let Some(modem_proxy) = modem_proxy {
+                let number = modem_proxy
+                    .own_numbers()
+                    .await
+                    .ok()
+                    .and_then(|numbers| {
+                        numbers.into_iter().find(|number| !number.trim().is_empty())
+                    })
+                    .unwrap_or_default();
+                icc_resp = fake_icc_profile::get_msisdn_sim_io(icc_io, &number);
+            }
+        }
+        let icc_resp =
+            icc_resp.unwrap_or_else(|| fake_icc_profile::get_default_sim_io(icc_io));
+        info!(
+            "ICC IO: command={:#x} file={:#x} sw={:#x}/{:#x}",
+            icc_io.command, icc_io.fileId, icc_resp.sw1, icc_resp.sw2
+        );
         okay!(&self, serial, iccIoForAppResponse, &icc_resp)
     }
     async fn iccOpenLogicalChannel(&self, serial: i32, _aid: &str, _p2: i32) -> binder::Result<()> {
