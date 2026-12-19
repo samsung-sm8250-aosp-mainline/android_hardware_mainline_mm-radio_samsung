@@ -305,7 +305,16 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
                             },
                             e = removed.next().fuse() => {
                                 let e = e.ok_or(Error::noneopt())?;
-                                is_modem(e.args()?.object_path.as_str())
+                                let args = e.args()?;
+                                let path = args.object_path.as_str();
+                                // A reprobe can reuse the path before the next snapshot.
+                                if args.interfaces.iter().any(|i| i.as_str() == "org.freedesktop.ModemManager1.Modem") {
+                                    if let Some(index) = bound.iter().position(|p| p == path) {
+                                        (cbks.modem_removed)(&rhm, path)?;
+                                        bound.remove(index);
+                                    }
+                                }
+                                is_modem(path)
                             },
                         };
                         if changed {
