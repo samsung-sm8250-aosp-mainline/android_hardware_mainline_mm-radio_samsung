@@ -13,7 +13,7 @@ use crate::{
     utils::{
         error::Error,
         iradio::{
-            declare_async_iradio, def, entry_check, ind, not_implemented, okay, shared, sharedmut,
+            declare_async_iradio, def, entry_check, ind, not_implemented, okay, resp_err, shared, sharedmut,
         },
     },
 };
@@ -33,6 +33,7 @@ use std::{collections::HashMap, sync::Arc};
 use zbus::{export::async_trait::async_trait, Connection};
 
 struct Call {
+    index: i32,
     proxy: CallProxy<'static>,
     stop_monitoring: Sender<()>,
 }
@@ -56,6 +57,8 @@ pub struct RadioVoiceShared {
     ussd_proxy: Option<UssdProxy<'static>>,
     voice_proxy: Option<VoiceProxy<'static>>,
 
+    generation: u64,
+    listener: Option<tokio::task::JoinHandle<()>>,
     calls: HashMap<String, Call>,
 }
 
@@ -69,11 +72,13 @@ impl Call {
         shared_in: &Arc<RwLock<RadioVoiceShared>>,
         path: &str,
         conn: Connection,
+        index: i32,
+        generation: u64,
     ) -> Result<Self, Error> {
         let (stop_monitoring, stop_monitoring_rx) = tokio::sync::mpsc::channel(1);
 
         let proxy = CallProxy::builder(&conn).path(path.to_string()).build().await?;
-        let call = Call { proxy, stop_monitoring };
+        let call = Call { index, proxy, stop_monitoring };
 
         let call_state = call.proxy.state().await?;
         if call_state == mm_call_state::TERMINATED {
@@ -89,6 +94,9 @@ impl Call {
                 let mut stop = stop_monitoring_rx;
                 {
                     let shared = shared.read().await;
+                    if shared.generation != generation {
+                        return Ok(());
+                    }
                     shared.notify_call_state_changed();
                 }
                 info!("Call monitoring started");
@@ -98,6 +106,9 @@ impl Call {
                             let new_state = state.ok_or(Error::noneopt())?.get().await?;
                             info!("Call state: {}", new_state);
                             let mut shared = shared.write().await;
+                            if shared.generation != generation {
+                                break;
+                            }
                             shared.notify_call_state_changed();
                             if new_state == mm_call_state::TERMINATED {
                                 shared.calls.remove(path.as_str());
@@ -132,47 +143,72 @@ impl Call {
             _ => None,
         }
     }
+}
 
-    fn get_index(&self) -> Result<i32, Error> {
-        let path = self.proxy.inner().path().as_str();
-        Ok(path.split('/').last().ok_or(Error::noneopt())?.parse()?)
-    }
+fn next_call_index(used: impl Iterator<Item = i32> + Clone) -> Option<i32> {
+    (1..=19).find(|index| !used.clone().any(|current| current == *index))
 }
 
 impl RadioVoiceShared {
+    fn reset_calls(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(listener) = self.listener.take() {
+            listener.abort();
+        }
+        if !self.calls.is_empty() {
+            self.calls.clear();
+            self.notify_call_state_changed();
+        }
+    }
+
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioVoiceShared>>,
         modem_proxy: &ModemProxy<'static>,
     ) -> Result<(), Error> {
-        /* Setup shared structure */
-        {
-            let mut shared = block_on(shared_in.write());
-            shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.inner().connection();
-            let path = modem_proxy.inner().path().to_string();
-            shared.ussd_proxy =
-                Some(block_on(UssdProxy::builder(conn).path(path.clone()).build())?);
-            shared.voice_proxy = Some(block_on(VoiceProxy::builder(conn).path(path).build())?);
-            shared.modem_bound = true;
-            shared.calls = HashMap::new();
-        }
-        /* Register event listeners */
+        let conn = modem_proxy.inner().connection();
+        let path = modem_proxy.inner().path().to_string();
+        let ussd = block_on(UssdProxy::builder(conn).path(path.clone()).build())?;
+        let voice = block_on(VoiceProxy::builder(conn).path(path).build())?;
+        let mut state = block_on(shared_in.write());
+        state.reset_calls();
+        state.modem_proxy = Some(modem_proxy.clone());
+        state.ussd_proxy = Some(ussd);
+        state.voice_proxy = Some(voice.clone());
+        state.modem_bound = true;
+        let generation = state.generation;
         let shared = shared_in.clone();
-        spawn(async move {
+        state.listener = Some(spawn(async move {
             let result: Result<(), Error> = async {
-                let mm_voice_c =
-                    shared.read().await.voice_proxy.as_ref().ok_or(Error::noneopt())?.clone();
-                let mut call_added = mm_voice_c.receive_call_added().await?;
-                let mut call_deleted = mm_voice_c.receive_call_deleted().await?;
+                let mut call_added = voice.receive_call_added().await?;
+                let mut call_deleted = voice.receive_call_deleted().await?;
+                // Voice may appear after the data and SIM interfaces.
+                match voice.list_calls().await {
+                    Ok(calls) => {
+                        for call in calls {
+                            Self::add_call(&shared, call.to_string(), generation)
+                                .await
+                                .unwrap_or_else(|e| e.log());
+                        }
+                    }
+                    Err(e) => log::warn!("Initial call list unavailable: {}", e),
+                }
                 loop {
                     select! {
-                        path = call_added.next().fuse() => {
-                            let path = path.ok_or(Error::noneopt())?;
-                            Self::add_call(&shared, path.args()?.call_path().to_string()).await.unwrap_or_else(|e| e.log());
+                        event = call_added.next().fuse() => {
+                            let event = event.ok_or(Error::noneopt())?;
+                            let path = event.args()?.call_path().to_string();
+                            Self::add_call(&shared, path, generation).await.unwrap_or_else(|e| e.log());
                         },
-                        path = call_deleted.next().fuse() => {
-                            let path = path.ok_or(Error::noneopt())?;
-                            Self::delete_call(&shared, path.args()?.call_path().to_string()).await.unwrap_or_else(|e| e.log());
+                        event = call_deleted.next().fuse() => {
+                            let event = event.ok_or(Error::noneopt())?;
+                            let path = event.args()?.call_path().to_string();
+                            let mut state = shared.write().await;
+                            if state.generation != generation {
+                                break;
+                            }
+                            if state.calls.remove(&path).is_some() {
+                                state.notify_call_state_changed();
+                            }
                         },
                         complete => break,
                     }
@@ -181,25 +217,13 @@ impl RadioVoiceShared {
                 Ok(())
             }.await;
             result.unwrap_or_else(|e| e.log());
-        });
-        /* Query calls from the Modem Manager */
-        {
-            let calls = {
-                let shared = block_on(shared_in.read());
-                block_on(shared.voice_proxy.as_ref().ok_or(Error::noneopt())?.list_calls())?
-            };
-            let shared = shared_in.clone();
-            spawn(async move {
-                for call in calls {
-                    Self::add_call(&shared, call.to_string()).await.unwrap_or_else(|e| e.log());
-                }
-            });
-        }
+        }));
         Ok(())
     }
 
     pub(crate) fn unbind(shared_in: &Arc<RwLock<RadioVoiceShared>>) -> Result<(), Error> {
         let mut shared = block_on(shared_in.write());
+        shared.reset_calls();
         shared.modem_bound = false;
         shared.modem_proxy = None;
         shared.ussd_proxy = None;
@@ -210,29 +234,22 @@ impl RadioVoiceShared {
     async fn add_call(
         shared_in: &Arc<RwLock<RadioVoiceShared>>,
         path: String,
+        generation: u64,
     ) -> Result<(), Error> {
         let mut shared = shared_in.write().await;
+        if shared.generation != generation || !shared.modem_bound {
+            return Err(Error::new("Voice modem changed"));
+        }
         if shared.calls.contains_key(&path) {
             info!("Call already exists");
             return Ok(());
         }
         let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection().clone();
-        let call = Call::new(shared_in, &path, conn).await?;
+        let index = next_call_index(shared.calls.values().map(|call| call.index))
+            .ok_or(Error::new("No free call index"))?;
+        let call = Call::new(shared_in, &path, conn, index, generation).await?;
         shared.calls.insert(path.clone(), call);
         info!("Call added: {:?}", path);
-        Ok(())
-    }
-
-    async fn delete_call(
-        shared: &Arc<RwLock<RadioVoiceShared>>,
-        path: String,
-    ) -> Result<(), Error> {
-        let mut shared = shared.write().await;
-        info!("Call deleted: {:?}", path);
-        if !shared.calls.contains_key(&path) {
-            return Err(Error::new("Call is not in list"));
-        }
-        shared.calls.remove(&path);
         Ok(())
     }
 
@@ -257,14 +274,20 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         entry_check!(&self, serial, acceptCallResponse);
         let result: Result<(), Error> = async {
             let shared = shared!(&self);
-            let call = shared.find_call(mm_call_state::RINGING_IN).await;
-            if let Some(call) = call {
+            if let Some(call) = shared.find_call(mm_call_state::RINGING_IN).await {
                 call.proxy.accept().await?;
+            } else if shared.find_call(mm_call_state::WAITING).await.is_some() {
+                shared.voice_proxy.as_ref().ok_or(Error::noneopt())?.hold_and_accept().await?;
+            } else {
+                return Err(Error::new("No incoming call"));
             }
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, acceptCallResponse);
+        }
         okay!(&self, serial, acceptCallResponse)
     }
     async fn cancelPendingUssd(&self, serial: i32) -> binder::Result<()> {
@@ -300,19 +323,26 @@ impl IRadioVoiceAsyncServer for RadioVoice {
             let voice_proxy = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
             let mut call_props = HashMap::new();
             call_props.insert("number", dial_info.address.clone().into());
+            let generation = shared.generation;
             let path = voice_proxy.create_call(call_props).await?;
             drop(shared);
 
-            RadioVoiceShared::add_call(&self.shared, path.to_string()).await?;
+            RadioVoiceShared::add_call(&self.shared, path.to_string(), generation).await?;
 
             let shared = shared!(&self);
+            if shared.generation != generation {
+                return Err(Error::new("Voice modem changed"));
+            }
             shared.calls.get(&path.to_string()).ok_or(Error::noneopt())?.proxy.start().await?;
 
             info!("Dialing: {:?}", path);
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, dialResponse);
+        }
         okay!(&self, serial, dialResponse)
     }
     async fn emergencyDial(
@@ -381,7 +411,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
 
                 let vcall = VoiceCall::Call {
                     state: call_state.ok_or(Error::noneopt())?,
-                    index: call.get_index()? + 1,
+                    index: call.index,
                     isMpty: proxy.multiparty().await?,
                     isMT: proxy.direction().await? == mm_call_direction::INCOMING,
                     isVoice: true,
@@ -395,8 +425,12 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, getCurrentCallsResponse, def());
+        }
 
+        calls.sort_by_key(|call| call.index);
         okay!(&self, serial, getCurrentCallsResponse, &calls)
     }
     async fn getLastCallFailCause(&self, serial: i32) -> binder::Result<()> {
@@ -427,14 +461,17 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     async fn hangup(&self, serial: i32, gsm_index: i32) -> binder::Result<()> {
         entry_check!(&self, serial, hangupConnectionResponse);
         let result: Result<(), Error> = async {
-            let path = format!("/org/freedesktop/ModemManager1/Call/{}", gsm_index - 1);
-            info!("hangup path: {}", path);
             let shared = shared!(&self);
-            shared.calls.get(&path).ok_or(Error::noneopt())?.proxy.hangup().await?;
+            let call = shared.calls.values().find(|call| call.index == gsm_index)
+                .ok_or(Error::noneopt())?;
+            call.proxy.hangup().await?;
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, hangupConnectionResponse);
+        }
         okay!(&self, serial, hangupConnectionResponse)
     }
     async fn hangupForegroundResumeBackground(&self, serial: i32) -> binder::Result<()> {
@@ -546,13 +583,16 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         entry_check!(&self, serial, separateConnectionResponse);
         let result: Result<(), Error> = async {
             let shared = shared!(&self);
-            let path = format!("/org/freedesktop/ModemManager1/Call/{}", gsm_index - 1);
-            info!("separateConnection path: {}", path);
-            shared.calls.get(&path).ok_or(Error::noneopt())?.proxy.leave_multiparty().await?;
+            let call = shared.calls.values().find(|call| call.index == gsm_index)
+                .ok_or(Error::noneopt())?;
+            call.proxy.leave_multiparty().await?;
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, separateConnectionResponse);
+        }
         okay!(&self, serial, separateConnectionResponse)
     }
     async fn setCallForward(
