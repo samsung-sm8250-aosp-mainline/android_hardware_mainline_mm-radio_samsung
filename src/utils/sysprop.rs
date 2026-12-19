@@ -22,5 +22,9 @@ pub(crate) fn get_prop(name: &str) -> Option<String> {
 }
 
 pub(crate) fn is_dsds() -> bool {
-    matches!(get_prop("persist.radio.multisim.config").as_deref(), Some("dsds"))
+    match get_prop("vendor.r8q.modem.simslotcount").as_deref() {
+        Some("2") => true,
+        Some("1") => false,
+        _ => matches!(get_prop("persist.radio.multisim.config").as_deref(), Some("dsds")),
+    }
 }

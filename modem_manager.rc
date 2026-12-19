@@ -15,3 +15,6 @@ on post-fs-data
     start vendor.dbus-daemon
     wait /data/vendor/dbus/system_bus_socket
     chmod 0666 /data/vendor/dbus/system_bus_socket
+
+on boot
+    start vendor.modemmanager
