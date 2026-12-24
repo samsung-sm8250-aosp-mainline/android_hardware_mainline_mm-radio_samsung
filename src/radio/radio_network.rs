@@ -53,7 +53,7 @@ const RAF_3G: i32 = RadioAccessFamily::UMTS.0
     | RadioAccessFamily::HSUPA.0
     | RadioAccessFamily::HSPA.0
     | RadioAccessFamily::HSPAP.0;
-const RAF_4G: i32 = RadioAccessFamily::LTE.0;
+const RAF_4G: i32 = RadioAccessFamily::LTE.0 | RadioAccessFamily::LTE_CA.0;
 const RAF_5G: i32 = RadioAccessFamily::NR.0;
 
 // MMModemMode bitmask
