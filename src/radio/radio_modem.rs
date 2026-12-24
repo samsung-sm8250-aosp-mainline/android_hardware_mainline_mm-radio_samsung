@@ -184,7 +184,19 @@ impl IRadioModemAsyncServer for RadioModem {
     }
     async fn getBasebandVersion(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getBasebandVersionResponse, "");
-        okay!(&self, serial, getBasebandVersionResponse, "10000")
+        let mp = shared!(&self).modem_proxy.clone();
+        let rev = if let Some(mp) = mp {
+            mp.revision().await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let rev = rev
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('-');
+        let rev = if rev.is_empty() { "unknown" } else { rev };
+        okay!(&self, serial, getBasebandVersionResponse, rev)
     }
     async fn getDeviceIdentity(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
