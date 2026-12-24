@@ -233,7 +233,8 @@ impl IRadioModemAsyncServer for RadioModem {
                             | RadioAccessFamily::HSUPA.0
                             | RadioAccessFamily::HSPA.0
                             | RadioAccessFamily::HSPAP.0
-                            | RadioAccessFamily::LTE.0,
+                            | RadioAccessFamily::LTE.0
+                            | RadioAccessFamily::NR.0,
                     ),
                 }],
                 ..Default::default()
@@ -362,7 +363,8 @@ impl IRadioModemAsyncServer for RadioModem {
                 | RadioAccessFamily::HSUPA.0
                 | RadioAccessFamily::HSPA.0
                 | RadioAccessFamily::HSPAP.0
-                | RadioAccessFamily::LTE.0,
+                | RadioAccessFamily::LTE.0
+                | RadioAccessFamily::NR.0,
             status: STATUS_SUCCESS,
             session: 0,
         };
