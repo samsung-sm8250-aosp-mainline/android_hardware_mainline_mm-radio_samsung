@@ -964,10 +964,13 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
         }
         let preferred: u32 = if allowed.count_ones() <= 1 {
             MM_MODE_NONE
+        } else if (allowed & MM_MODE_4G) != 0 {
+            // Qualcomm QMI NAS (e.g. SDX55M) reports preferred=4g when both 4G
+            // and 5G are allowed (LTE anchor for 5G NSA). Requesting preferred=5g
+            // makes ModemManager fail the post-set reload check.
+            MM_MODE_4G
         } else if (allowed & MM_MODE_5G) != 0 {
             MM_MODE_5G
-        } else if (allowed & MM_MODE_4G) != 0 {
-            MM_MODE_4G
         } else if (allowed & MM_MODE_3G) != 0 {
             MM_MODE_3G
         } else {
