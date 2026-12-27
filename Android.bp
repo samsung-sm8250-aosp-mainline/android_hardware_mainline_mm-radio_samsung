@@ -128,6 +128,7 @@ rust_binary {
         "libandroid_logger",
         "libbinder_rs",
         "libfutures",
+        "liblibc",
         "liblog_rust",
         "libtokio",
         "libzbus_mm_radio",
