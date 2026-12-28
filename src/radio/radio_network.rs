@@ -29,22 +29,25 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
     CellInfoNr::*,
     CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::{Gsm, Lte, Nr, Wcdma},
     CellInfoWcdma::*, EutranRegistrationInfo::*, EvdoSignalStrength::*, GsmSignalStrength::*,
-    IRadioNetwork::*, IRadioNetworkIndication::*, IRadioNetworkResponse::*, LteSignalStrength::*,
-    LteVopsInfo::*, NetworkScanRequest::*, NrDualConnectivityState::*, NrSignalStrength::*,
-    OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*, RegState::*, RegStateResult::*,
-    SignalStrength::*, SignalThresholdInfo::*, TdscdmaSignalStrength::*, UsageSetting::*,
-    WcdmaSignalStrength::*,
+    IRadioNetwork::*, IRadioNetworkIndication::*, IRadioNetworkResponse::*, IndicationFilter::*,
+    LteSignalStrength::*, LteVopsInfo::*, NetworkScanRequest::*, NrDualConnectivityState::*,
+    NrSignalStrength::*, OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*, RegState::*,
+    RegStateResult::*, SignalStrength::*, SignalThresholdInfo::*, TdscdmaSignalStrength::*,
+    UsageSetting::*, WcdmaSignalStrength::*,
 };
 
 use crate::utils::binder_async::{block_on, spawn};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use binder::{BinderFeatures, Strong};
 use futures::{select, FutureExt, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
-use zbus::zvariant::OwnedValue;
+use zbus::zvariant::{OwnedValue, Value};
+
+const SIGNAL_POLL_INTERVAL_SECS: u32 = 5;
+const MUTED_RSSI_THRESHOLD_DB: u32 = 100;
 
 const RAF_2G: i32 =
     RadioAccessFamily::GSM.0 | RadioAccessFamily::GPRS.0 | RadioAccessFamily::EDGE.0;
@@ -450,6 +453,8 @@ pub struct RadioNetworkShared {
     signal_proxy: Option<SignalProxy<'static>>,
 
     signal_strength: SignalStrength,
+    signal_reports: bool,
+    signal_config: Arc<Mutex<()>>,
     usage_setting: UsageSetting,
     manual_selection: bool,
 }
@@ -464,6 +469,8 @@ impl Default for RadioNetworkShared {
             modem_3gpp_proxy: None,
             signal_proxy: None,
             signal_strength: empty_signal_strength(),
+            signal_reports: true,
+            signal_config: Arc::default(),
             usage_setting: UsageSetting::VOICE_CENTRIC,
             manual_selection: false,
         }
@@ -695,7 +702,7 @@ impl RadioNetworkShared {
                         s.modem_proxy.as_ref().ok_or(Error::noneopt())?.clone(),
                     )
                 };
-                let _ = sp.setup(5).await;
+                Self::configure_signal_reports(&shared_cl).await;
                 let mut nr5g_prop = sp.receive_nr5g_changed().await;
                 let mut lte_prop = sp.receive_lte_changed().await;
                 let mut umts_prop = sp.receive_umts_changed().await;
@@ -781,6 +788,27 @@ impl RadioNetworkShared {
         shared.signal_proxy = None;
         shared.signal_strength = empty_signal_strength();
         Ok(())
+    }
+
+    async fn configure_signal_reports(shared_in: &Arc<RwLock<RadioNetworkShared>>) {
+        let config = shared_in.read().await.signal_config.clone();
+        let _guard = config.lock().await;
+        let (sp, enabled) = {
+            let shared = shared_in.read().await;
+            (shared.signal_proxy.clone(), shared.signal_reports)
+        };
+        let Some(sp) = sp else { return };
+        let threshold = |db: u32| HashMap::from([("rssi-threshold", Value::from(db))]);
+        let result = if enabled {
+            let polling = sp.setup(SIGNAL_POLL_INTERVAL_SECS).await;
+            sp.setup_thresholds(threshold(0)).await.and(polling)
+        } else {
+            let muted = sp.setup_thresholds(threshold(MUTED_RSSI_THRESHOLD_DB)).await;
+            sp.setup(0).await.and(muted)
+        };
+        if let Err(e) = result {
+            warn!("Failed to configure signal reports (enabled: {enabled}): {e}");
+        }
     }
 
     pub(crate) async fn notify_frontend(
@@ -1043,9 +1071,12 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
     async fn setIndicationFilter(
         &self,
         serial: i32,
-        _indication_filter: i32,
+        indication_filter: i32,
     ) -> binder::Result<()> {
+        sharedmut!(&self).signal_reports =
+            (indication_filter & IndicationFilter::SIGNAL_STRENGTH.0) != 0;
         entry_check!(&self, serial, setIndicationFilterResponse);
+        RadioNetworkShared::configure_signal_reports(&self.shared).await;
         okay!(&self, serial, setIndicationFilterResponse)
     }
 
@@ -1121,10 +1152,7 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
         }
 
         entry_check!(&self, serial, setSignalStrengthReportingCriteriaResponse);
-        let sp = shared!(&self).signal_proxy.clone();
-        if let Some(sp) = sp {
-            let _ = sp.setup(5).await;
-        }
+        RadioNetworkShared::configure_signal_reports(&self.shared).await;
         okay!(&self, serial, setSignalStrengthReportingCriteriaResponse)
     }
 
