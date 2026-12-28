@@ -16,6 +16,7 @@ use crate::{
             declare_async_iradio, def, entry_check, ind, invalid_arg, not_implemented, okay,
             shared, sharedmut,
         },
+        qmi::{self, QmiClient, SERVICE_NAS},
     },
 };
 use android_hardware_radio::aidl::android::hardware::radio::{
@@ -43,11 +44,16 @@ use futures::{select, FutureExt, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use zbus::export::async_trait::async_trait;
 use zbus::zvariant::{OwnedValue, Value};
 
 const SIGNAL_POLL_INTERVAL_SECS: u32 = 5;
 const MUTED_RSSI_THRESHOLD_DB: u32 = 100;
+
+const NAS_GET_SYSTEM_INFO: u16 = 0x004d;
+const NAS_IMS_VOICE_SUPPORT: u8 = 0x29;
+const VOPS_RETRY_DELAYS_SECS: [u64; 4] = [2, 5, 15, 30];
 
 const RAF_2G: i32 =
     RadioAccessFamily::GSM.0 | RadioAccessFamily::GPRS.0 | RadioAccessFamily::EDGE.0;
@@ -455,6 +461,7 @@ pub struct RadioNetworkShared {
     signal_strength: SignalStrength,
     signal_reports: bool,
     signal_config: Arc<Mutex<()>>,
+    vops_check: Arc<Mutex<()>>,
     usage_setting: UsageSetting,
     manual_selection: bool,
 }
@@ -471,6 +478,7 @@ impl Default for RadioNetworkShared {
             signal_strength: empty_signal_strength(),
             signal_reports: true,
             signal_config: Arc::default(),
+            vops_check: Arc::default(),
             usage_setting: UsageSetting::VOICE_CENTRIC,
             manual_selection: false,
         }
@@ -653,9 +661,14 @@ impl RadioNetwork {
             }
         });
 
+        let vops = registered && rat == RadioTechnology::LTE && ims_voice_supported().await;
+        if registered && rat == RadioTechnology::LTE && !vops {
+            RadioNetworkShared::watch_ims_voice(&self.shared).await;
+        }
+
         let access_info = if rat == RadioTechnology::LTE {
             AccessTechnologySpecificInfo::EutranInfo(EutranRegistrationInfo {
-                lteVopsInfo: LteVopsInfo { isVopsSupported: false, isEmcBearerSupported: false },
+                lteVopsInfo: LteVopsInfo { isVopsSupported: vops, isEmcBearerSupported: false },
                 ..Default::default()
             })
         } else {
@@ -673,7 +686,39 @@ impl RadioNetwork {
     }
 }
 
+async fn ims_voice_supported() -> bool {
+    let info = qmi::run(|| QmiClient::open(SERVICE_NAS)?.request(NAS_GET_SYSTEM_INFO, &[])).await;
+    match info {
+        Ok(info) => info.get(&NAS_IMS_VOICE_SUPPORT).is_some_and(|v| v.first() == Some(&1)),
+        Err(e) => {
+            e.log();
+            false
+        }
+    }
+}
+
 impl RadioNetworkShared {
+    async fn watch_ims_voice(shared_in: &Arc<RwLock<RadioNetworkShared>>) {
+        let check = shared_in.read().await.vops_check.clone();
+        let Ok(guard) = check.try_lock_owned() else { return };
+        let shared_cl = shared_in.clone();
+        spawn(async move {
+            let _guard = guard;
+            for delay in VOPS_RETRY_DELAYS_SECS {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if !shared_cl.read().await.modem_bound {
+                    return;
+                }
+                if ims_voice_supported().await {
+                    if let Some(ind) = &shared_cl.read().await.indication {
+                        let _ = ind.networkStateChanged(RadioIndicationType::UNSOLICITED);
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioNetworkShared>>,
         modem_proxy: &ModemProxy<'static>,
