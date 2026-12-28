@@ -9,6 +9,7 @@ pub(crate) mod binder_async;
 pub(crate) mod error;
 pub(crate) mod iradio;
 pub(crate) mod pdu_helpers;
+pub(crate) mod qmi;
 pub(crate) mod sms_deliver_encode;
 pub(crate) mod sms_submit_decode;
 pub(crate) mod sysprop;

@@ -13,6 +13,7 @@ use crate::{
             declare_async_iradio, def, entry_check, invalid_arg, not_implemented, okay, resp_err,
             shared, sharedmut,
         },
+        qmi,
     },
 };
 use android_hardware_radio::aidl::android::hardware::radio::{
@@ -22,18 +23,19 @@ use android_hardware_radio_config::aidl::android::hardware::radio::config::SlotP
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
     AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
     CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
-    IccIo::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*, PinState::*,
-    SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*, SimRefreshResult::*,
+    IccIo::*, IccIoResult::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*,
+    PinState::*, SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*, SimRefreshResult::*,
 };
 
 use crate::utils::binder_async::{block_on, spawn};
 use tokio::sync::RwLock;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use binder::{BinderFeatures, Strong};
 use log::info;
 use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
 
-use super::fake_icc_profile;
+use super::{fake_icc_profile, sim_auth};
 
 #[derive(Default)]
 pub struct RadioSimShared {
@@ -382,11 +384,34 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn requestIccSimAuthentication(
         &self,
         serial: i32,
-        _auth_context: i32,
-        _auth_data: &str,
+        auth_context: i32,
+        auth_data: &str,
         _aid: &str,
     ) -> binder::Result<()> {
-        not_implemented!(&self, serial, requestIccSimAuthenticationResponse, &def())
+        entry_check!(&self, serial, requestIccSimAuthenticationResponse, &def());
+        let Ok(challenge) = BASE64_STANDARD.decode(auth_data) else {
+            return invalid_arg!(&self, serial, requestIccSimAuthenticationResponse, &def());
+        };
+        match qmi::run(move || sim_auth::authenticate(auth_context, &challenge)).await {
+            Ok(response) => {
+                let result = IccIoResult {
+                    sw1: response.sw1.into(),
+                    sw2: response.sw2.into(),
+                    simResponse: BASE64_STANDARD.encode(&response.data),
+                };
+                okay!(&self, serial, requestIccSimAuthenticationResponse, &result)
+            }
+            Err(e) => {
+                e.log();
+                resp_err!(
+                    &self,
+                    serial,
+                    RadioError::GENERIC_FAILURE,
+                    requestIccSimAuthenticationResponse,
+                    &def()
+                )
+            }
+        }
     }
     async fn responseAcknowledgement(&self) -> binder::Result<()> {
         Ok(())

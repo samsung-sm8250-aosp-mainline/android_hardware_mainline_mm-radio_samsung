@@ -112,10 +112,19 @@ cc_library_static {
     srcs: ["src/radio/link.c"],
 }
 
+cc_library_static {
+    name: "libmm_radio_qmi",
+    vendor: true,
+    srcs: ["src/utils/qmi.c"],
+}
+
 rust_binary {
     name: "android.hardware.mm-radio-service",
     crate_name: "mm_radio_service",
-    static_libs: ["libmm_radio_link"],
+    static_libs: [
+        "libmm_radio_link",
+        "libmm_radio_qmi",
+    ],
     srcs: ["src/main.rs"],
     edition: "2021",
     vendor: true,
@@ -133,6 +142,7 @@ rust_binary {
         "libandroid_hardware_radio_v3_mm_radio",
         "libandroid_hardware_radio_voice_v3_mm_radio",
         "libandroid_logger",
+        "libbase64_rust",
         "libbinder_rs",
         "libfutures",
         "liblog_rust",
