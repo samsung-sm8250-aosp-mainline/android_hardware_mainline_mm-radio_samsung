@@ -6,6 +6,7 @@
  */
 
 pub(crate) mod fake_icc_profile;
+pub(crate) mod ims_profile;
 pub(crate) mod radio_config;
 pub(crate) mod radio_data;
 pub(crate) mod radio_messaging;

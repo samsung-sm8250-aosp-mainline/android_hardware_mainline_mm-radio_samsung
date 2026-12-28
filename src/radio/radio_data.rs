@@ -7,7 +7,9 @@
 
 use crate::mm_zbus::mm_bearer_proxy::BearerProxy;
 use crate::mm_zbus::mm_modem_proxy::ModemProxy;
+use crate::radio::ims_profile::{self, ImsProfile};
 use crate::utils::error::Error;
+use crate::utils::qmi;
 use crate::utils::iradio::{
     declare_async_iradio, entry_check, not_implemented, okay, shared, sharedmut,
 };
@@ -39,6 +41,8 @@ extern "C" {
         count: usize,
     ) -> i32;
 }
+
+const APN_TYPE_IMS: i32 = 1 << 6;
 
 fn update_link(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> std::io::Result<i32> {
     use std::ffi::CString;
@@ -92,6 +96,7 @@ struct ActiveBearer {
     addresses: Vec<(String, i32)>, // (cidr, properties)
     dnses: Vec<String>,
     gateways: Vec<String>,
+    pcscf: Vec<String>,
     mtu_v4: i32,
     mtu_v6: i32,
     dnn: Option<String>,
@@ -118,6 +123,7 @@ impl ActiveBearer {
                 .collect(),
             dnses: self.dnses.clone(),
             gateways: self.gateways.clone(),
+            pcscf: self.pcscf.clone(),
             mtuV4: self.mtu_v4,
             mtuV6: self.mtu_v6,
             trafficDescriptors: match &self.dnn {
@@ -135,6 +141,39 @@ fn val_str(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
 
 fn val_u32(map: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
     map.get(key).and_then(|v| u32::try_from(v.clone()).ok())
+}
+
+fn val_strs(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
+    map.get(key).and_then(|v| Vec::<String>::try_from(v.clone()).ok()).unwrap_or_default()
+}
+
+async fn prepare_ims_profile(info: &DataProfileInfo) -> Option<i32> {
+    if info.supportedApnTypesBitmap & APN_TYPE_IMS == 0 || info.apn.is_empty() {
+        return None;
+    }
+    let profile = ImsProfile {
+        apn: info.apn.clone(),
+        pdp_type: match info.protocol {
+            PdpProtocolType::IPV6 => ims_profile::PDP_IPV6,
+            PdpProtocolType::IPV4V6 => ims_profile::PDP_IPV4V6,
+            _ => ims_profile::PDP_IPV4,
+        },
+        user: info.user.clone(),
+        password: info.password.clone(),
+        auth: match info.authType {
+            ApnAuthType::PAP_NO_CHAP => ims_profile::AUTH_PAP,
+            ApnAuthType::NO_PAP_CHAP => ims_profile::AUTH_CHAP,
+            ApnAuthType::PAP_CHAP => ims_profile::AUTH_PAP | ims_profile::AUTH_CHAP,
+            _ => 0,
+        },
+    };
+    match qmi::run(move || profile.prepare()).await {
+        Ok(id) => Some(id),
+        Err(e) => {
+            e.log();
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -446,6 +485,10 @@ impl IRadioDataAsyncServer for RadioData {
             _ => 1,
         };
         props.insert("allowed-auth", Value::from(auth));
+        if let Some(id) = prepare_ims_profile(data_profile_info).await {
+            info!("setupDataCall: using IMS profile {}", id);
+            props.insert("profile-id", Value::from(id));
+        }
 
         let bearer_path = match mp.create_bearer(props).await {
             Ok(p) => p,
@@ -499,6 +542,8 @@ impl IRadioDataAsyncServer for RadioData {
         let mut addresses = Vec::new();
         let mut dnses = Vec::new();
         let mut gateways = Vec::new();
+        let mut pcscf = val_strs(&ip6, "pcscf");
+        pcscf.extend(val_strs(&ip4, "pcscf"));
         let mut has_v4 = false;
         let mut has_v6 = false;
         let mut mtu_v4 = 1500i32;
@@ -568,6 +613,7 @@ impl IRadioDataAsyncServer for RadioData {
                     addresses: addresses.clone(),
                     dnses: dnses.clone(),
                     gateways: gateways.clone(),
+                    pcscf: pcscf.clone(),
                     mtu_v4,
                     mtu_v6,
                     dnn: dnn.clone(),
@@ -590,6 +636,7 @@ impl IRadioDataAsyncServer for RadioData {
                 addresses,
                 dnses,
                 gateways,
+                pcscf,
                 mtu_v4,
                 mtu_v6,
                 dnn,
@@ -605,8 +652,14 @@ impl IRadioDataAsyncServer for RadioData {
         };
 
         info!(
-            "setupDataCall: CONNECTED cid={} ifname={} addrs={:?} gw={:?} dns={:?} mtu={}",
-            result.cid, result.ifname, result.addresses, result.gateways, result.dnses, result.mtuV4
+            "setupDataCall: CONNECTED cid={} ifname={} addrs={:?} gw={:?} dns={:?} pcscf={:?} mtu={}",
+            result.cid,
+            result.ifname,
+            result.addresses,
+            result.gateways,
+            result.dnses,
+            result.pcscf,
+            result.mtuV4
         );
         {
             let shared = shared!(&self);
