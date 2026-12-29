@@ -124,6 +124,7 @@ pub struct RadioDataShared {
     active_bearers: HashMap<i32, ActiveBearer>,
     next_cid: i32,
     data_disallowed: bool,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -132,20 +133,38 @@ pub struct RadioData {
 }
 
 impl RadioDataShared {
+    fn remove_bearer(&mut self, cid: i32) -> Option<ActiveBearer> {
+        let bearer = self.active_bearers.remove(&cid)?;
+        if !self.active_bearers.values().any(|b| b.ifname == bearer.ifname) {
+            teardown_interface(&bearer.ifname);
+        }
+        Some(bearer)
+    }
+
+    fn invalidate_bearers(&mut self) -> Vec<ActiveBearer> {
+        self.generation = self.generation.wrapping_add(1);
+        let mut interfaces = std::collections::HashSet::new();
+        for bearer in self.active_bearers.values() {
+            if interfaces.insert(&bearer.ifname) {
+                teardown_interface(&bearer.ifname);
+            }
+        }
+        self.active_bearers.drain().map(|(_, bearer)| bearer).collect()
+    }
+
+    fn accepts_setup(&self, generation: u64) -> bool {
+        self.modem_bound && !self.data_disallowed && self.generation == generation
+    }
+
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioDataShared>>,
         modem_proxy: &ModemProxy<'static>,
     ) -> Result<(), Error> {
         {
             let mut shared = block_on(shared_in.write());
+            shared.invalidate_bearers();
             shared.modem_proxy = Some(modem_proxy.clone());
             shared.modem_bound = true;
-            /* Flush stale bearers; data_disallowed is desired state
-             * and must survive rebinds. */
-            for bearer in shared.active_bearers.values() {
-                teardown_interface(&bearer.ifname);
-            }
-            shared.active_bearers.clear();
             if shared.next_cid <= 0 {
                 shared.next_cid = 1;
             }
@@ -157,12 +176,9 @@ impl RadioDataShared {
     pub(crate) fn unbind(shared_in: &Arc<RwLock<RadioDataShared>>) -> Result<(), Error> {
         {
             let mut shared = block_on(shared_in.write());
-            for bearer in shared.active_bearers.values() {
-                teardown_interface(&bearer.ifname);
-            }
+            shared.invalidate_bearers();
             shared.modem_proxy = None;
             shared.modem_bound = false;
-            shared.active_bearers.clear();
         }
         Self::notify_framework(shared_in)?;
         Ok(())
@@ -177,7 +193,6 @@ impl RadioDataShared {
         bearers: Vec<ActiveBearer>,
     ) {
         for bearer in bearers {
-            teardown_interface(&bearer.ifname);
             if let Some(mp) = modem_proxy {
                 if let Ok(bp) = BearerProxy::builder(mp.inner().connection())
                     .path(bearer.bearer_path.clone())
@@ -224,10 +239,10 @@ impl IRadioDataAsyncServer for RadioData {
         info!("deactivateDataCall: cid={}", cid);
         let (mp, removed) = {
             let mut shared = sharedmut!(&self);
-            (shared.modem_proxy.clone(), shared.active_bearers.remove(&cid))
+            let removed = shared.remove_bearer(cid);
+            (shared.modem_proxy.clone(), removed)
         };
         if let (Some(mp), Some(bearer)) = (mp, removed) {
-            teardown_interface(&bearer.ifname);
             if let Ok(bp) = BearerProxy::builder(mp.inner().connection())
                 .path(bearer.bearer_path.clone())
                 .build()
@@ -267,7 +282,7 @@ impl IRadioDataAsyncServer for RadioData {
         /* No entry_check: desired state, also called on the
          * secondary frontend and during reprobe. Dropping it there
          * lost setDataAllowed(true) after a SIM switch. */
-        let (mp, bearers, indication) = {
+        let (mp, bearers) = {
             let mut shared = sharedmut!(&self);
             if shared.response.is_none() {
                 return Err(binder::Status::from(binder::StatusCode::NO_INIT));
@@ -276,15 +291,17 @@ impl IRadioDataAsyncServer for RadioData {
             let bearers = if allow {
                 Vec::new()
             } else {
-                shared.active_bearers.drain().map(|(_, b)| b).collect()
+                shared.invalidate_bearers()
             };
-            (shared.modem_proxy.clone(), bearers, shared.indication.clone())
+            (shared.modem_proxy.clone(), bearers)
         };
         if !bearers.is_empty() {
             info!("setDataAllowed(false): tearing down {} bearer(s)", bearers.len());
             RadioDataShared::disconnect_bearers(&mp, bearers).await;
-            if let Some(ind) = indication {
-                let _ = ind.dataCallListChanged(RadioIndicationType::UNSOLICITED, &[]);
+            let shared = shared!(&self);
+            if let Some(ind) = &shared.indication {
+                let list = shared.current_call_list();
+                let _ = ind.dataCallListChanged(RadioIndicationType::UNSOLICITED, &list);
             }
         }
         okay!(&self, serial, setDataAllowedResponse)
@@ -334,7 +351,7 @@ impl IRadioDataAsyncServer for RadioData {
     ) -> binder::Result<()> {
         /* No entry_check: its default result (cause NONE, cid 0) is
          * not retried by Android. Report a retryable failure. */
-        {
+        let (mp, generation) = {
             let shared = shared!(&self);
             if shared.response.is_none() {
                 return Err(binder::Status::from(binder::StatusCode::NO_INIT));
@@ -362,17 +379,13 @@ impl IRadioDataAsyncServer for RadioData {
                 drop(shared);
                 return okay!(&self, serial, setupDataCallResponse, &fail);
             }
-        }
+            (shared.modem_proxy.clone(), shared.generation)
+        };
         info!(
             "setupDataCall: apn='{}' protocol={:?} roaming={}",
             data_profile_info.apn, data_profile_info.protocol, roaming_allowed
         );
 
-        let mp = {
-            let shared = shared!(&self);
-            shared.modem_proxy.clone()
-        };
-        let modem_path = mp.as_ref().map(|mp| mp.inner().path().to_string());
         let Some(mp) = mp else {
             let fail = SetupDataCallResult {
                 cause: DataCallFailCause::ERROR_UNSPECIFIED,
@@ -516,13 +529,7 @@ impl IRadioDataAsyncServer for RadioData {
             let mut shared = sharedmut!(&self);
             /* Binding may have moved to the other SIM while
              * create_bearer/connect were in flight. */
-            let still_current = !shared.data_disallowed
-                && shared.modem_bound
-                && shared
-                    .modem_proxy
-                    .as_ref()
-                    .is_some_and(|mp| Some(mp.inner().path().to_string()) == modem_path);
-            if still_current {
+            if shared.accepts_setup(generation) {
                 configure_interface(&ifname, mtu_v4.min(mtu_v6), &addresses);
                 let cid = shared.next_cid.max(1);
                 shared.next_cid = cid + 1;
