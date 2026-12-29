@@ -379,6 +379,18 @@ impl IRadioModemAsyncServer for RadioModem {
                 };
                 if let Some(mp) = mp {
                     spawn(async move {
+                        // Android powers up both logical radios at boot. A missing
+                        // SIM is represented by the root object path.
+                        let Ok(slots) = mp.sim_slots().await else {
+                            return;
+                        };
+                        let Some(target) = slots.get(slot) else {
+                            return;
+                        };
+                        if target.as_str() == "/" {
+                            return;
+                        }
+
                         info!("RadioModem: switching primary SIM to slot {}", slot + 1);
                         if let Err(e) = mp.set_primary_sim_slot((slot + 1) as u32).await {
                             info!("RadioModem: SIM switch failed: {:?}", e);
