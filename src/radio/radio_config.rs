@@ -48,7 +48,7 @@ pub struct RadioConfig {
     shared: Arc<RwLock<RadioConfigShared>>,
     binding: watch::Sender<Option<(usize, ModemProxy<'static>)>>,
     switching: Arc<Mutex<()>>,
-    desired_slot: Arc<std::sync::Mutex<Option<usize>>>,
+    desired_slot: watch::Sender<Option<usize>>,
     restore_pending: Arc<AtomicBool>,
 }
 
@@ -58,7 +58,7 @@ impl Default for RadioConfig {
             shared: Default::default(),
             binding: watch::channel(None).0,
             switching: Default::default(),
-            desired_slot: Default::default(),
+            desired_slot: watch::channel(None).0,
             restore_pending: Default::default(),
         }
     }
@@ -69,7 +69,7 @@ impl RadioConfig {
         self.binding.send_replace(Some((slot, modem)));
         /* Reprobe makes ModemManager pick its default primary slot and
          * Android does not repeat setPreferredDataModem: restore it. */
-        let desired = self.desired_slot.lock().map(|d| *d).unwrap_or(None);
+        let desired = *self.desired_slot.borrow();
         if let Some(desired) = desired {
             if desired != slot
                 && !self.restore_pending.swap(true, Ordering::SeqCst)
@@ -98,10 +98,23 @@ impl RadioConfig {
     }
 
     fn wants_slot(&self, slot: usize) -> bool {
-        self.desired_slot.lock().is_ok_and(|desired| *desired == Some(slot))
+        *self.desired_slot.borrow() == Some(slot)
     }
 
     async fn select_data_slot(&self, slot: usize) -> bool {
+        use futures::FutureExt;
+
+        let mut desired = self.desired_slot.subscribe();
+        if *desired.borrow() != Some(slot) {
+            return false;
+        }
+        futures::select_biased! {
+            _ = desired.changed().fuse() => false,
+            selected = self.switch_data_slot(slot).fuse() => selected,
+        }
+    }
+
+    async fn switch_data_slot(&self, slot: usize) -> bool {
         let _guard = self.switching.lock().await;
         let mut binding = self.binding.subscribe();
         let mut attempts = 0;
@@ -240,9 +253,14 @@ impl IRadioConfigAsyncServer for RadioConfig {
         if modem_id < 0 || modem_id > 1 || (modem_id == 1 && !is_dsds()) {
             return invalid_arg!(&self, serial, setPreferredDataModemResponse);
         }
-        if let Ok(mut desired) = self.desired_slot.lock() {
-            *desired = Some(modem_id as usize);
-        }
+        self.desired_slot.send_if_modified(|desired| {
+            let next = Some(modem_id as usize);
+            if *desired == next {
+                return false;
+            }
+            *desired = next;
+            true
+        });
         let config = self.clone();
         let response = resp!(&self).clone();
         crate::utils::binder_async::spawn(async move {
