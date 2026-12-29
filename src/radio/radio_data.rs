@@ -26,39 +26,60 @@ use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use log::{error, info, warn};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-fn run_ip(args: &[&str]) {
-    match Command::new("/system/bin/ip").args(args).output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => warn!(
-            "ip {:?} failed ({}): {}",
-            args,
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => warn!("ip {:?} exec failed: {}", args, e),
-    }
+extern "C" {
+    fn mm_radio_link(
+        name: *const std::ffi::c_char,
+        mtu: i32,
+        ips: *const *const std::ffi::c_char,
+        prefixes: *const i32,
+        count: usize,
+    ) -> i32;
 }
 
-fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) {
-    let mtu_str = mtu.max(1280).to_string();
-    // rmnet mux devices reject an MTU above their max in the same command
-    // that brings the link up, and then the link stays down.
-    run_ip(&["link", "set", "dev", ifname, "up"]);
-    run_ip(&["link", "set", "dev", ifname, "mtu", &mtu_str]);
-    run_ip(&["addr", "flush", "dev", ifname, "scope", "global"]);
+fn update_link(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+
+    let invalid = || Error::from(ErrorKind::InvalidInput);
+    let name = CString::new(ifname).map_err(|_| invalid())?;
+    let mut ips = Vec::new();
+    let mut prefixes = Vec::new();
     for (cidr, _) in addresses {
-        run_ip(&["addr", "replace", cidr, "dev", ifname]);
+        let (ip, prefix) = cidr.split_once('/').ok_or_else(invalid)?;
+        ips.push(CString::new(ip).map_err(|_| invalid())?);
+        prefixes.push(prefix.parse::<i32>().map_err(|_| invalid())?);
     }
+    let pointers: Vec<_> = ips.iter().map(|ip| ip.as_ptr()).collect();
+    // The synchronous call borrows both arrays and their backing strings.
+    let ret = unsafe {
+        mm_radio_link(name.as_ptr(), mtu, pointers.as_ptr(), prefixes.as_ptr(), ips.len())
+    };
+    if ret < 0 {
+        return Err(Error::from_raw_os_error(-ret));
+    }
+    Ok(())
+}
+
+fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> bool {
+    if addresses.is_empty() {
+        warn!("No IP address for {}", ifname);
+        return false;
+    }
+    if let Err(e) = update_link(ifname, mtu.max(1280), addresses) {
+        warn!("Cannot configure {}: {}", ifname, e);
+        return false;
+    }
+    true
 }
 
 fn teardown_interface(ifname: &str) {
-    run_ip(&["addr", "flush", "dev", ifname, "scope", "global"]);
-    run_ip(&["link", "set", "dev", ifname, "down"]);
+    if let Err(e) = update_link(ifname, 0, &[]) {
+        warn!("Cannot tear down {}: {}", ifname, e);
+    }
 }
 
 struct ActiveBearer {
@@ -529,8 +550,9 @@ impl IRadioDataAsyncServer for RadioData {
             let mut shared = sharedmut!(&self);
             /* Binding may have moved to the other SIM while
              * create_bearer/connect were in flight. */
-            if shared.accepts_setup(generation) {
-                configure_interface(&ifname, mtu_v4.min(mtu_v6), &addresses);
+            if shared.accepts_setup(generation)
+                && configure_interface(&ifname, mtu_v4.min(mtu_v6), &addresses)
+            {
                 let cid = shared.next_cid.max(1);
                 shared.next_cid = cid + 1;
                 let active = ActiveBearer {
@@ -554,7 +576,7 @@ impl IRadioDataAsyncServer for RadioData {
             }
         };
         let Some((result, list)) = inserted else {
-            warn!("setupDataCall: modem binding changed during setup, dropping bearer");
+            warn!("setupDataCall: setup failed or binding changed, dropping bearer");
             let bearer = ActiveBearer {
                 cid: -1,
                 bearer_path,

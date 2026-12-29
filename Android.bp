@@ -106,9 +106,16 @@ rust_library {
     rustlibs: ["libandroid_hardware_radio_v3_mm_radio"],
 }
 
+cc_library_static {
+    name: "libmm_radio_link",
+    vendor: true,
+    srcs: ["src/radio/link.c"],
+}
+
 rust_binary {
     name: "android.hardware.mm-radio-service",
     crate_name: "mm_radio_service",
+    static_libs: ["libmm_radio_link"],
     srcs: ["src/main.rs"],
     edition: "2021",
     vendor: true,
