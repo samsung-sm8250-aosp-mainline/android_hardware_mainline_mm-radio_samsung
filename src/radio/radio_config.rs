@@ -20,7 +20,8 @@ use android_hardware_radio_config::aidl::android::hardware::radio::config::{
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::CardStatus::{
     STATE_ABSENT, STATE_PRESENT,
 };
-use tokio::sync::RwLock;
+use crate::mm_zbus::mm_modem_proxy::ModemProxy;
+use tokio::sync::{watch, Mutex, RwLock};
 use binder::{BinderFeatures, Strong};
 use log::info;
 use std::sync::Arc;
@@ -38,12 +39,72 @@ pub struct RadioConfigShared {
     slot_mapping: Vec<SlotPortMapping>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RadioConfig {
     shared: Arc<RwLock<RadioConfigShared>>,
+    binding: watch::Sender<Option<(usize, ModemProxy<'static>)>>,
+    switching: Arc<Mutex<()>>,
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            shared: Default::default(),
+            binding: watch::channel(None).0,
+            switching: Default::default(),
+        }
+    }
 }
 
 impl RadioConfig {
+    pub(crate) fn bind_data_slot(&self, slot: usize, modem: ModemProxy<'static>) {
+        self.binding.send_replace(Some((slot, modem)));
+    }
+
+    pub(crate) fn unbind_data_slot(&self, path: &str) {
+        self.binding.send_if_modified(|binding| {
+            if binding.as_ref().is_some_and(|(_, mp)| mp.inner().path().as_str() == path) {
+                *binding = None;
+                return true;
+            }
+            false
+        });
+    }
+
+    async fn select_data_slot(&self, slot: usize) -> bool {
+        let _guard = self.switching.lock().await;
+        let mut binding = self.binding.subscribe();
+        let current = {
+            let Ok(state) = binding.wait_for(|state| state.is_some()).await else {
+                return false;
+            };
+            (*state).clone()
+        };
+        let Some((active, modem)) = current else {
+            return false;
+        };
+        if active == slot {
+            return true;
+        }
+        let Ok(slots) = modem.sim_slots().await else {
+            return false;
+        };
+        if !slots.get(slot).is_some_and(|path| path.as_str() != "/")
+            || binding.has_changed().unwrap_or(true)
+        {
+            return false;
+        }
+        if let Err(e) = modem.set_primary_sim_slot((slot + 1) as u32).await {
+            log::warn!("Failed to select data slot {}: {:?}", slot + 1, e);
+            return false;
+        }
+        let rebound = binding
+            .wait_for(|state| state.as_ref().is_some_and(|(index, _)| *index == slot))
+            .await
+            .is_ok();
+        rebound
+    }
+
     pub(crate) fn set_card(&self, slot_index: usize, iccid: Option<String>, definitive: bool) {
         let mut shared = crate::utils::binder_async::block_on(self.shared.write());
         if iccid.is_none() && !definitive {
@@ -113,12 +174,28 @@ impl IRadioConfigAsyncServer for RadioConfig {
         not_implemented!(&self, serial, setNumOfLiveModemsResponse)
     }
     async fn setPreferredDataModem(&self, serial: i32, modem_id: i8) -> binder::Result<()> {
-        if modem_id < 0 {
+        entry_check!(&self, serial, setPreferredDataModemResponse);
+        if modem_id < 0 || modem_id > 1 || (modem_id == 1 && !is_dsds()) {
             return invalid_arg!(&self, serial, setPreferredDataModemResponse);
         }
-        entry_check!(&self, serial, setPreferredDataModemResponse);
-        info!("setPreferredDataModem: modem = {}", modem_id);
-        okay!(&self, serial, setPreferredDataModemResponse)
+        let config = self.clone();
+        let response = resp!(&self).clone();
+        crate::utils::binder_async::spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                config.select_data_slot(modem_id as usize),
+            )
+            .await;
+            let error = if matches!(result, Ok(true)) {
+                RadioError::NONE
+            } else {
+                RadioError::RADIO_NOT_AVAILABLE
+            };
+            if let Err(e) = response.setPreferredDataModemResponse(&respond(serial, error)) {
+                log::warn!("Failed to report data slot selection: {:?}", e);
+            }
+        });
+        Ok(())
     }
     async fn setResponseFunctions(
         &self,
@@ -131,7 +208,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
         shared.indication = Some(radio_indication.clone());
         shared.modem_bound = true; /* for compatibility */
         let mut slots = vec![SimSlotStatus {
-            cardState: STATE_PRESENT,
+            cardState: if shared.slot_iccids[0].is_some() { STATE_PRESENT } else { STATE_ABSENT },
             portInfo: vec![SimPortInfo {
                 iccId: shared.slot_iccids[0].clone().unwrap_or_default(),
                 logicalSlotId: 0,

@@ -122,6 +122,7 @@ pub struct RadioDataShared {
     modem_proxy: Option<ModemProxy<'static>>,
     active_bearers: HashMap<i32, ActiveBearer>,
     next_cid: i32,
+    data_disallowed: bool,
 }
 
 #[derive(Default)]
@@ -235,7 +236,7 @@ impl IRadioDataAsyncServer for RadioData {
     }
     async fn setDataAllowed(&self, serial: i32, allow: bool) -> binder::Result<()> {
         entry_check!(&self, serial, setDataAllowedResponse);
-        info!("setDataAllowed: {}", allow);
+        sharedmut!(&self).data_disallowed = !allow;
         okay!(&self, serial, setDataAllowedResponse)
     }
     async fn setDataProfile(
@@ -282,6 +283,12 @@ impl IRadioDataAsyncServer for RadioData {
         _match_all_rule_allowed: bool,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, setupDataCallResponse, &Default::default());
+        if shared!(&self).data_disallowed {
+            return crate::utils::iradio::resp_err!(
+                &self, serial, RadioError::INVALID_STATE,
+                setupDataCallResponse, &Default::default()
+            );
+        }
         info!(
             "setupDataCall: apn='{}' protocol={:?} roaming={}",
             data_profile_info.apn, data_profile_info.protocol, roaming_allowed

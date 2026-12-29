@@ -135,7 +135,17 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
             /* Multi SIM Single Standby: the modem serves the primary SIM
              * slot; bind it to that slot's frontend so identities stay on
              * their physical slots across SIM switches. */
-            let primary_slot = block_on(modem_proxy.primary_sim_slot()).unwrap_or(0);
+            let primary_slot = block_on(async {
+                let reported = modem_proxy.primary_sim_slot().await.unwrap_or(0);
+                if let (Ok(primary), Ok(slots)) = (modem_proxy.sim().await, modem_proxy.sim_slots().await) {
+                    if primary.as_str() != "/" {
+                        if let Some(index) = slots.iter().position(|path| path == &primary) {
+                            return index as u32 + 1;
+                        }
+                    }
+                }
+                reported
+            });
             let frontends = rhm.frontends.lock().map_err(|_| Error::poisoned())?;
             let wanted = format!("slot{}", primary_slot.max(1));
             let slot = frontends
@@ -169,6 +179,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
             RadioNetworkShared::bind(&feb.radio_network_shared, &modem_proxy)?;
             let iccid = RadioSimShared::bind(&feb.radio_sim_shared, &modem_proxy)?;
             RadioVoiceShared::bind(&feb.radio_voice_shared, &modem_proxy)?;
+            rhm.config.bind_data_slot(slot_index, modem_proxy.clone());
             rhm.config.set_card(slot_index, iccid, true);
             info!("Modem \"{}\" bound to slot \"{}\"", path, slot);
 
@@ -226,6 +237,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
             let (slot, feb) =
                 feb.ok_or(Error::new(format!("Modem \"{path}\" was not bound").as_str()))?;
 
+            rhm.config.unbind_data_slot(path);
             RadioDataShared::unbind(&feb.radio_data_shared)?;
             RadioMessagingShared::unbind(&feb.radio_messaging_shared)?;
             RadioModemShared::unbind(&feb.radio_modem_shared)?;

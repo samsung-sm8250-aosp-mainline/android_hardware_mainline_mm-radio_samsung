@@ -102,39 +102,29 @@ impl RadioSimShared {
         shared_in: &Arc<RwLock<RadioSimShared>>,
         modem: &ModemProxy<'static>,
     ) -> Result<Option<String>, Error> {
+        let slot = block_on(shared_in.read()).slot_index as usize;
         let (sim_proxy, iccid, definitive_absent) = block_on(async {
-            let mut found = None;
-            let mut definitive_absent = false;
-            if let Ok(primary) = modem.sim().await {
-                if primary.as_str() != "/" {
-                    if let Ok(slots) = modem.sim_slots().await {
-                        if slots.len() == 2 && slots.contains(&primary) {
-                            definitive_absent =
-                                !slots.iter().any(|p| p.as_str() != "/" && p != &primary);
-                            if let Some(path) =
-                                slots.into_iter().find(|p| p.as_str() != "/" && p != &primary)
-                            {
-                                if let Ok(sim) = SimProxy::builder(modem.inner().connection())
-                                    .path(path)
-                                    .build()
-                                    .await
-                                {
-                                    let iccid = sim
-                                        .sim_identifier()
-                                        .await
-                                        .ok()
-                                        .filter(|id| !id.is_empty());
-                                    found = Some((sim, iccid));
-                                }
-                            }
-                        }
-                    }
-                }
+            let Ok(slots) = modem.sim_slots().await else {
+                return (None, None, false);
+            };
+            let Some(path) = slots.get(slot) else {
+                return (None, None, false);
+            };
+            if path.as_str() == "/" {
+                return (None, None, slots.len() == 2 && slots.iter().any(|p| p.as_str() != "/"));
             }
-            match found {
-                Some((sim, iccid)) => (Some(sim), iccid, false),
-                None => (None, None, definitive_absent),
+            if modem.sim().await.is_ok_and(|primary| primary == *path) {
+                return (None, None, false);
             }
+            let Ok(sim) = SimProxy::builder(modem.inner().connection())
+                .path(path.clone())
+                .build()
+                .await
+            else {
+                return (None, None, false);
+            };
+            let iccid = sim.sim_identifier().await.ok().filter(|id| !id.is_empty());
+            (Some(sim), iccid, false)
         });
         {
             let mut shared = block_on(shared_in.write());
