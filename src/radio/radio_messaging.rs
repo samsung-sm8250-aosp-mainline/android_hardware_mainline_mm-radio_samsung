@@ -25,6 +25,7 @@ use crate::{
             sharedmut,
         },
         pdu_helpers::address::{address_from_pdu, address_to_pdu},
+        qmi::{self, QmiClient, SERVICE_WMS},
         sms_deliver_encode::{cbm_pdu_encode, sms_deliver_encode, sms_status_report_encode},
         sms_submit_decode::sms_submit_decode,
     },
@@ -56,6 +57,9 @@ use zbus::{
     export::async_trait::async_trait,
     zvariant::{ObjectPath, OwnedObjectPath, Value},
 };
+
+const WMS_GET_SMSC_ADDRESS: u16 = 0x0034;
+const WMS_TLV_SMSC_ADDRESS: u8 = 0x01;
 
 struct MultipartBuffer {
     parts: BTreeMap<u8, String>,
@@ -122,6 +126,28 @@ fn clean_smsc_number(raw: &str) -> String {
         }
     }
     unquoted.to_string()
+}
+
+fn parse_smsc_address(value: &[u8]) -> Option<String> {
+    let (kind, rest) = value.split_first_chunk::<3>()?;
+    let (&len, digits) = rest.split_first()?;
+    let digits = std::str::from_utf8(digits.get(..usize::from(len))?).ok()?;
+    let number = digits.trim_matches(|c: char| c == '"' || c == '\0' || c.is_whitespace());
+    if number.is_empty() {
+        None
+    } else if kind == b"145" && !number.starts_with('+') {
+        Some(format!("+{number}"))
+    } else {
+        Some(number.to_string())
+    }
+}
+
+fn read_smsc_address() -> Result<String, Error> {
+    let reply = QmiClient::open(SERVICE_WMS)?.request(WMS_GET_SMSC_ADDRESS, &[])?;
+    reply
+        .get(&WMS_TLV_SMSC_ADDRESS)
+        .and_then(|value| parse_smsc_address(value))
+        .ok_or_else(|| Error::new("No SMSC address in the QMI reply"))
 }
 
 fn build_smsc_prefix(smsc: &str) -> String {
@@ -815,7 +841,13 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
 
     async fn getSmscAddress(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getSmscAddressResponse, def());
-        let smsc = shared!(&self).smsc_address.clone();
+        let mut smsc = shared!(&self).smsc_address.clone();
+        if smsc.is_empty() {
+            match qmi::run(read_smsc_address).await {
+                Ok(address) => smsc = address,
+                Err(e) => warn!("Failed to read the SMSC address: {e:?}"),
+            }
+        }
         okay!(&self, serial, getSmscAddressResponse, &smsc)
     }
 

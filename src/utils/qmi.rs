@@ -13,6 +13,7 @@ use super::error::Error;
 
 pub(crate) const SERVICE_WDS: u32 = 0x01;
 pub(crate) const SERVICE_NAS: u32 = 0x03;
+pub(crate) const SERVICE_WMS: u32 = 0x05;
 pub(crate) const SERVICE_UIM: u32 = 0x0b;
 
 const TLV_RESULT: u8 = 0x02;
