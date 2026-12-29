@@ -112,8 +112,13 @@ int mm_radio_link(const char *name, int mtu, const char *const *ips,
         return -errno;
     struct timeval timeout = { .tv_sec = 2 };
     int ret = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ? -errno : 0;
-    if (!ret && mtu)
+    if (!ret && mtu) {
         ret = set_link(fd, index, mtu);
+        if ((ret == -EINVAL || ret == -ERANGE) && mtu > 1280) {
+            mtu = 1280;
+            ret = set_link(fd, index, mtu);
+        }
+    }
     if (!ret)
         ret = flush(fd, index, name);
     for (size_t i = 0; !ret && i < count; i++) {
@@ -131,5 +136,5 @@ int mm_radio_link(const char *name, int mtu, const char *const *ips,
             ret = down;
     }
     close(fd);
-    return ret;
+    return ret ? ret : mtu;
 }

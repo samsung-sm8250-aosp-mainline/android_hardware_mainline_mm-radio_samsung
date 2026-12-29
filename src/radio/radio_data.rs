@@ -40,7 +40,7 @@ extern "C" {
     ) -> i32;
 }
 
-fn update_link(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> std::io::Result<()> {
+fn update_link(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> std::io::Result<i32> {
     use std::ffi::CString;
     use std::io::{Error, ErrorKind};
 
@@ -61,19 +61,21 @@ fn update_link(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> std::io::
     if ret < 0 {
         return Err(Error::from_raw_os_error(-ret));
     }
-    Ok(())
+    Ok(ret)
 }
 
-fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> bool {
+fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> Option<i32> {
     if addresses.is_empty() {
         warn!("No IP address for {}", ifname);
-        return false;
+        return None;
     }
-    if let Err(e) = update_link(ifname, mtu.max(1280), addresses) {
-        warn!("Cannot configure {}: {}", ifname, e);
-        return false;
+    match update_link(ifname, mtu.max(1280), addresses) {
+        Ok(applied) => Some(applied),
+        Err(e) => {
+            warn!("Cannot configure {}: {}", ifname, e);
+            None
+        }
     }
-    true
 }
 
 fn teardown_interface(ifname: &str) {
@@ -550,9 +552,12 @@ impl IRadioDataAsyncServer for RadioData {
             let mut shared = sharedmut!(&self);
             /* Binding may have moved to the other SIM while
              * create_bearer/connect were in flight. */
-            if shared.accepts_setup(generation)
-                && configure_interface(&ifname, mtu_v4.min(mtu_v6), &addresses)
-            {
+            let applied = shared.accepts_setup(generation)
+                .then(|| configure_interface(&ifname, mtu_v4.min(mtu_v6), &addresses))
+                .flatten();
+            if let Some(mtu) = applied {
+                mtu_v4 = mtu_v4.min(mtu);
+                mtu_v6 = mtu_v6.min(mtu);
                 let cid = shared.next_cid.max(1);
                 shared.next_cid = cid + 1;
                 let active = ActiveBearer {
