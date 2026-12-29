@@ -24,7 +24,10 @@ use crate::mm_zbus::mm_modem_proxy::ModemProxy;
 use tokio::sync::{watch, Mutex, RwLock};
 use binder::{BinderFeatures, Strong};
 use log::info;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use zbus::export::async_trait::async_trait;
 
 #[derive(Default)]
@@ -44,6 +47,8 @@ pub struct RadioConfig {
     shared: Arc<RwLock<RadioConfigShared>>,
     binding: watch::Sender<Option<(usize, ModemProxy<'static>)>>,
     switching: Arc<Mutex<()>>,
+    desired_slot: Arc<std::sync::Mutex<Option<usize>>>,
+    restore_pending: Arc<AtomicBool>,
 }
 
 impl Default for RadioConfig {
@@ -52,6 +57,8 @@ impl Default for RadioConfig {
             shared: Default::default(),
             binding: watch::channel(None).0,
             switching: Default::default(),
+            desired_slot: Default::default(),
+            restore_pending: Default::default(),
         }
     }
 }
@@ -59,6 +66,24 @@ impl Default for RadioConfig {
 impl RadioConfig {
     pub(crate) fn bind_data_slot(&self, slot: usize, modem: ModemProxy<'static>) {
         self.binding.send_replace(Some((slot, modem)));
+        /* Reprobe makes ModemManager pick its default primary slot and
+         * Android does not repeat setPreferredDataModem: restore it. */
+        let desired = self.desired_slot.lock().map(|d| *d).unwrap_or(None);
+        if let Some(desired) = desired {
+            if desired != slot
+                && !self.restore_pending.swap(true, Ordering::SeqCst)
+            {
+                let config = self.clone();
+                crate::utils::binder_async::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        config.select_data_slot(desired),
+                    )
+                    .await;
+                    config.restore_pending.store(false, Ordering::SeqCst);
+                });
+            }
+        }
     }
 
     pub(crate) fn unbind_data_slot(&self, path: &str) {
@@ -74,35 +99,70 @@ impl RadioConfig {
     async fn select_data_slot(&self, slot: usize) -> bool {
         let _guard = self.switching.lock().await;
         let mut binding = self.binding.subscribe();
-        let current = {
-            let Ok(state) = binding.wait_for(|state| state.is_some()).await else {
-                return false;
+        let mut attempts = 0;
+        loop {
+            let current = {
+                let Ok(state) = binding.wait_for(|state| state.is_some()).await else {
+                    return false;
+                };
+                (*state).clone()
             };
-            (*state).clone()
-        };
-        let Some((active, modem)) = current else {
-            return false;
-        };
-        if active == slot {
-            return true;
+            let Some((active, modem)) = current else {
+                continue;
+            };
+            if active == slot {
+                return true;
+            }
+            if attempts >= 2 {
+                return false;
+            }
+            let modem_path = modem.inner().path().to_string();
+            let slots = match modem.sim_slots().await {
+                Ok(slots) => slots,
+                Err(_) => {
+                    /* Modem went away mid-check: wait for the next
+                     * binding instead of failing the switch. */
+                    if binding.borrow().as_ref().is_some_and(|(index, mp)| {
+                        *index == active && mp.inner().path().as_str() == modem_path
+                    }) {
+                        return false;
+                    }
+                    continue;
+                }
+            };
+            /* Rebound meanwhile? Re-evaluate from scratch. */
+            if !binding.borrow().as_ref().is_some_and(|(index, mp)| {
+                *index == active && mp.inner().path().as_str() == modem_path
+            }) {
+                continue;
+            }
+            if !slots.get(slot).is_some_and(|path| path.as_str() != "/") {
+                return false;
+            }
+            attempts += 1;
+            if let Err(e) = modem.set_primary_sim_slot((slot + 1) as u32).await {
+                log::warn!("Failed to select data slot {}: {:?}", slot + 1, e);
+                if binding.borrow().as_ref().is_some_and(|(index, mp)| {
+                    *index == active && mp.inner().path().as_str() == modem_path
+                }) {
+                    return false;
+                }
+                continue;
+            }
+            /* SetPrimarySimSlot returns before reprobe: wait for any
+             * rebind and loop if it lands on the wrong frontend. */
+            let rebound = binding
+                .wait_for(|state| {
+                    state.as_ref().is_some_and(|(index, mp)| {
+                        *index == slot || mp.inner().path().as_str() != modem_path
+                    })
+                })
+                .await
+                .is_ok();
+            if !rebound {
+                return false;
+            }
         }
-        let Ok(slots) = modem.sim_slots().await else {
-            return false;
-        };
-        if !slots.get(slot).is_some_and(|path| path.as_str() != "/")
-            || binding.has_changed().unwrap_or(true)
-        {
-            return false;
-        }
-        if let Err(e) = modem.set_primary_sim_slot((slot + 1) as u32).await {
-            log::warn!("Failed to select data slot {}: {:?}", slot + 1, e);
-            return false;
-        }
-        let rebound = binding
-            .wait_for(|state| state.as_ref().is_some_and(|(index, _)| *index == slot))
-            .await
-            .is_ok();
-        rebound
     }
 
     pub(crate) fn set_card(&self, slot_index: usize, iccid: Option<String>, definitive: bool) {
@@ -178,11 +238,14 @@ impl IRadioConfigAsyncServer for RadioConfig {
         if modem_id < 0 || modem_id > 1 || (modem_id == 1 && !is_dsds()) {
             return invalid_arg!(&self, serial, setPreferredDataModemResponse);
         }
+        if let Ok(mut desired) = self.desired_slot.lock() {
+            *desired = Some(modem_id as usize);
+        }
         let config = self.clone();
         let response = resp!(&self).clone();
         crate::utils::binder_async::spawn(async move {
             let result = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
+                std::time::Duration::from_secs(60),
                 config.select_data_slot(modem_id as usize),
             )
             .await;
