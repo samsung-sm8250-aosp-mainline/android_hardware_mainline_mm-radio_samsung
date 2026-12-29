@@ -20,6 +20,7 @@ use android_hardware_radio_config::aidl::android::hardware::radio::config::{
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::CardStatus::{
     STATE_ABSENT, STATE_PRESENT,
 };
+use crate::mm_zbus::consts::mm_modem_state;
 use crate::mm_zbus::mm_modem_proxy::ModemProxy;
 use tokio::sync::{watch, Mutex, RwLock};
 use binder::{BinderFeatures, Strong};
@@ -96,6 +97,10 @@ impl RadioConfig {
         });
     }
 
+    fn wants_slot(&self, slot: usize) -> bool {
+        self.desired_slot.lock().is_ok_and(|desired| *desired == Some(slot))
+    }
+
     async fn select_data_slot(&self, slot: usize) -> bool {
         let _guard = self.switching.lock().await;
         let mut binding = self.binding.subscribe();
@@ -110,8 +115,15 @@ impl RadioConfig {
             let Some((active, modem)) = current else {
                 continue;
             };
+            if !self.wants_slot(slot) {
+                return false;
+            }
             if active == slot {
-                return true;
+                let state = modem.state().await;
+                if binding.has_changed().unwrap_or(true) {
+                    continue;
+                }
+                return self.wants_slot(slot) && state.is_ok_and(|s| s > mm_modem_state::FAILED);
             }
             if attempts >= 2 {
                 return false;
@@ -136,7 +148,7 @@ impl RadioConfig {
             }) {
                 continue;
             }
-            if !slots.get(slot).is_some_and(|path| path.as_str() != "/") {
+            if !self.wants_slot(slot) || !slots.get(slot).is_some_and(|path| path.as_str() != "/") {
                 return false;
             }
             attempts += 1;
@@ -149,17 +161,7 @@ impl RadioConfig {
                 }
                 continue;
             }
-            /* SetPrimarySimSlot returns before reprobe: wait for any
-             * rebind and loop if it lands on the wrong frontend. */
-            let rebound = binding
-                .wait_for(|state| {
-                    state.as_ref().is_some_and(|(index, mp)| {
-                        *index == slot || mp.inner().path().as_str() != modem_path
-                    })
-                })
-                .await
-                .is_ok();
-            if !rebound {
+            if binding.changed().await.is_err() {
                 return false;
             }
         }

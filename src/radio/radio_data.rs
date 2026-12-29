@@ -12,6 +12,7 @@ use crate::utils::iradio::{
     declare_async_iradio, entry_check, not_implemented, okay, shared, sharedmut,
 };
 use android_hardware_radio::aidl::android::hardware::radio::AccessNetwork::AccessNetwork;
+use android_hardware_radio::aidl::android::hardware::radio::RadioError::RadioError;
 use android_hardware_radio::aidl::android::hardware::radio::RadioIndicationType::RadioIndicationType;
 use android_hardware_radio_data::aidl::android::hardware::radio::data::DataRequestReason::DataRequestReason as DRR;
 use android_hardware_radio_data::aidl::android::hardware::radio::data::{
@@ -23,7 +24,7 @@ use android_hardware_radio_data::aidl::android::hardware::radio::data::{
 use crate::utils::binder_async::block_on;
 use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
-use log::{info, warn};
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
