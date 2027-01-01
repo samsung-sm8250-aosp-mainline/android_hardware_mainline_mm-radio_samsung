@@ -387,8 +387,13 @@ impl IRadioVoiceAsyncServer for RadioVoice {
                 .call_waiting_query()
                 .await?)
         }.await;
-        let waiting = waiting?;
-        okay!(&self, serial, getCallWaitingResponse, waiting, 0)
+        match waiting {
+            Ok(waiting) => okay!(&self, serial, getCallWaitingResponse, waiting, 0),
+            Err(e) => {
+                e.log();
+                resp_err!(&self, serial, RadioError::INTERNAL_ERR, getCallWaitingResponse, false, 0)
+            }
+        }
     }
     async fn getClip(&self, serial: i32) -> binder::Result<()> {
         not_implemented!(&self, serial, getClipResponse, def())

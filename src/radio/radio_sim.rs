@@ -258,7 +258,19 @@ impl IRadioSimAsyncServer for RadioSim {
 
         let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
-            let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
+            let slot_map = SlotPortMapping { physicalSlotId: shared.slot_index, portId: 0 };
+            /* There is no SIM object for an empty slot */
+            let Some(sim_proxy) = shared.sim_proxy.as_ref() else {
+                return Ok(CardStatus {
+                    cardState: STATE_ABSENT,
+                    universalPinState: PinState::UNKNOWN,
+                    gsmUmtsSubscriptionAppIndex: -1,
+                    cdmaSubscriptionAppIndex: -1,
+                    imsSubscriptionAppIndex: -1,
+                    slotMap: slot_map,
+                    ..Default::default()
+                });
+            };
             let unlock_req = if let Some(mp) = &shared.modem_proxy {
                 mp.unlock_required().await.unwrap_or(1)
             } else {
@@ -298,12 +310,17 @@ impl IRadioSimAsyncServer for RadioSim {
                 imsSubscriptionAppIndex: -1,
                 iccid: sim_proxy.sim_identifier().await?.to_string(),
                 eid: sim_proxy.eid().await?,
-                slotMap: SlotPortMapping { physicalSlotId: shared.slot_index, portId: 0 },
+                slotMap: slot_map,
                 ..Default::default()
             })
         }.await;
-        let cs = cs?;
-        okay!(&self, serial, getIccCardStatusResponse, &cs)
+        match cs {
+            Ok(cs) => okay!(&self, serial, getIccCardStatusResponse, &cs),
+            Err(e) => {
+                e.log();
+                resp_err!(&self, serial, RadioError::INTERNAL_ERR, getIccCardStatusResponse, &def())
+            }
+        }
     }
     async fn getImsiForApp(&self, serial: i32, _aid: &str) -> binder::Result<()> {
         entry_check!(&self, serial, getImsiForAppResponse, "");
@@ -312,8 +329,13 @@ impl IRadioSimAsyncServer for RadioSim {
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
                 Ok(sim_proxy.imsi().await?)
             }.await;
-        let imsi = imsi?;
-        okay!(&self, serial, getImsiForAppResponse, imsi.as_str())
+        match imsi {
+            Ok(imsi) => okay!(&self, serial, getImsiForAppResponse, imsi.as_str()),
+            Err(e) => {
+                e.log();
+                resp_err!(&self, serial, RadioError::INTERNAL_ERR, getImsiForAppResponse, "")
+            }
+        }
     }
     async fn getSimPhonebookCapacity(&self, serial: i32) -> binder::Result<()> {
         not_implemented!(&self, serial, getSimPhonebookCapacityResponse, &def())
