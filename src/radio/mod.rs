@@ -15,3 +15,4 @@ pub(crate) mod radio_network;
 pub(crate) mod radio_sim;
 pub(crate) mod radio_voice;
 pub(crate) mod sim_auth;
+pub(crate) mod sim_identity;

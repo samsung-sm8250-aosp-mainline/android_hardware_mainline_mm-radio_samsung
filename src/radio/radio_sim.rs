@@ -28,14 +28,18 @@ use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
 };
 
 use crate::utils::binder_async::{block_on, spawn};
-use tokio::sync::RwLock;
+use futures::StreamExt;
+use tokio::{sync::RwLock, task::AbortHandle, time::sleep};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use binder::{BinderFeatures, Strong};
 use log::info;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use zbus::export::async_trait::async_trait;
 
-use super::{fake_icc_profile, sim_auth};
+use super::{fake_icc_profile, radio_config::RadioConfig, sim_auth, sim_identity};
+
+const SECONDARY_IMSI_ATTEMPTS: usize = 10;
+const SECONDARY_IMSI_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub struct RadioSimShared {
@@ -47,6 +51,11 @@ pub struct RadioSimShared {
     modem_proxy: Option<ModemProxy<'static>>,
     sim_proxy: Option<SimProxy<'static>>,
     secondary_iccid: Option<String>,
+    secondary_imsi: Option<String>,
+    /* ICCID and IMSI of the last SIM in this slot. A switch of the primary
+     * slot turns the other slot off, so they cannot be read again then. */
+    last_identity: Option<(String, String)>,
+    secondary_watch: Option<AbortHandle>,
 
     uiccapp_enabled: bool,
     card_power_state: CardPowerState,
@@ -69,6 +78,40 @@ impl RadioSim {
     }
 }
 
+struct SecondaryCard {
+    sim_proxy: Option<SimProxy<'static>>,
+    iccid: Option<String>,
+    definitive_absent: bool,
+}
+
+impl SecondaryCard {
+    fn missing(definitive_absent: bool) -> Self {
+        Self { sim_proxy: None, iccid: None, definitive_absent }
+    }
+
+    async fn read(modem: &ModemProxy<'static>, slot: usize) -> Self {
+        let Ok(slots) = modem.sim_slots().await else {
+            return Self::missing(false);
+        };
+        let Some(path) = slots.get(slot) else {
+            return Self::missing(false);
+        };
+        if path.as_str() == "/" {
+            return Self::missing(slots.len() == 2 && slots.iter().any(|p| p.as_str() != "/"));
+        }
+        if modem.sim().await.is_ok_and(|primary| primary == *path) {
+            return Self::missing(false);
+        }
+        let Ok(sim) =
+            SimProxy::builder(modem.inner().connection()).path(path.clone()).build().await
+        else {
+            return Self::missing(false);
+        };
+        let iccid = sim.sim_identifier().await.ok().filter(|id| !id.is_empty());
+        Self { sim_proxy: Some(sim), iccid, definitive_absent: false }
+    }
+}
+
 impl RadioSimShared {
     pub(crate) fn bind(
         shared_in: &Arc<RwLock<RadioSimShared>>,
@@ -79,6 +122,7 @@ impl RadioSimShared {
             let mut shared = block_on(shared_in.write());
             shared.modem_bound = true;
             shared.modem_proxy = Some(modem_proxy.clone());
+            shared.secondary_imsi = None;
             let was_secondary = shared.secondary_iccid.take().is_some();
             let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
@@ -107,49 +151,98 @@ impl RadioSimShared {
     pub(crate) fn bind_secondary(
         shared_in: &Arc<RwLock<RadioSimShared>>,
         modem: &ModemProxy<'static>,
+        config: &RadioConfig,
     ) -> Result<Option<String>, Error> {
         let slot = block_on(shared_in.read()).slot_index as usize;
-        let (sim_proxy, iccid, definitive_absent) = block_on(async {
-            let Ok(slots) = modem.sim_slots().await else {
-                return (None, None, false);
+        let card = block_on(SecondaryCard::read(modem, slot));
+        let mut shared = block_on(shared_in.write());
+        shared.modem_bound = true;
+        shared.modem_proxy = None;
+        shared.set_secondary(card);
+        shared.notify_framework()?;
+        let watch = Self::watch_secondary(shared_in.clone(), modem.clone(), config.clone());
+        let watch = spawn(async move { watch.await.unwrap_or_else(|e| e.log()) });
+        shared.secondary_watch = Some(watch.abort_handle());
+        Ok(shared.secondary_iccid.clone())
+    }
+
+    fn is_secondary(&self) -> bool {
+        self.modem_bound && self.modem_proxy.is_none()
+    }
+
+    fn set_secondary(&mut self, card: SecondaryCard) {
+        self.sim_proxy = card.sim_proxy;
+        /* Slot status can be incomplete while the modem is still
+         * being discovered; only a definitive empty slot clears the
+         * last known secondary card. */
+        if (card.iccid.is_none() && !card.definitive_absent) || card.iccid == self.secondary_iccid {
+            return;
+        }
+        self.secondary_imsi = self
+            .last_identity
+            .as_ref()
+            .filter(|(iccid, _)| Some(iccid) == card.iccid.as_ref())
+            .map(|(_, imsi)| imsi.clone());
+        self.secondary_iccid = card.iccid;
+    }
+
+    /* Keeps the secondary card up to date until the slot is unbound.
+     * Android only adds a SIM that is ready, and a ready SIM has an IMSI.
+     * ModemManager does not read it from a secondary slot. */
+    async fn watch_secondary(
+        shared_in: Arc<RwLock<RadioSimShared>>,
+        modem: ModemProxy<'static>,
+        config: RadioConfig,
+    ) -> Result<(), Error> {
+        let slot = shared_in.read().await.slot_index as usize;
+        let mut slots = modem.receive_sim_slots_changed().await;
+        /* The first item is the current value */
+        while slots.next().await.is_some() {
+            let card = SecondaryCard::read(&modem, slot).await;
+            let (iccid, known) = {
+                let mut shared = shared_in.write().await;
+                if !shared.is_secondary() {
+                    return Ok(());
+                }
+                let before = (shared.secondary_iccid.clone(), shared.sim_proxy.is_some());
+                shared.set_secondary(card);
+                let after = (shared.secondary_iccid.clone(), shared.sim_proxy.is_some());
+                if after != before {
+                    info!("The card in the secondary slot changed");
+                    config.set_card(slot, after.0.clone(), true);
+                    shared.notify_framework()?;
+                }
+                (after.0, shared.secondary_imsi.is_some())
             };
-            let Some(path) = slots.get(slot) else {
-                return (None, None, false);
+            let Some(iccid) = iccid.filter(|_| !known) else {
+                continue;
             };
-            if path.as_str() == "/" {
-                return (None, None, slots.len() == 2 && slots.iter().any(|p| p.as_str() != "/"));
-            }
-            if modem.sim().await.is_ok_and(|primary| primary == *path) {
-                return (None, None, false);
-            }
-            let Ok(sim) = SimProxy::builder(modem.inner().connection())
-                .path(path.clone())
-                .build()
-                .await
-            else {
-                return (None, None, false);
+            let Some(imsi) = Self::read_secondary_imsi(&iccid).await else {
+                continue;
             };
-            let iccid = sim.sim_identifier().await.ok().filter(|id| !id.is_empty());
-            (Some(sim), iccid, false)
-        });
-        {
-            let mut shared = block_on(shared_in.write());
-            shared.modem_bound = true;
-            shared.modem_proxy = None;
-            shared.sim_proxy = sim_proxy;
-            /* Slot status can be incomplete while the modem is still
-             * being discovered; only a definitive empty slot clears the
-             * last known secondary card. */
-            if iccid.is_some() || definitive_absent {
-                shared.secondary_iccid = iccid.clone();
+            let mut shared = shared_in.write().await;
+            if shared.is_secondary() && shared.secondary_iccid.as_ref() == Some(&iccid) {
+                shared.last_identity = Some((iccid, imsi.clone()));
+                shared.secondary_imsi = Some(imsi);
+                shared.notify_framework()?;
             }
         }
-        let iccid = {
-            let shared = block_on(shared_in.read());
-            shared.notify_framework()?;
-            iccid.or_else(|| shared.secondary_iccid.clone())
-        };
-        Ok(iccid)
+        Ok(())
+    }
+
+    /* The modem can still be starting the card */
+    async fn read_secondary_imsi(iccid: &str) -> Option<String> {
+        for attempt in 0..SECONDARY_IMSI_ATTEMPTS {
+            if attempt > 0 {
+                sleep(SECONDARY_IMSI_INTERVAL).await;
+            }
+            let iccid = iccid.to_string();
+            match qmi::run(move || sim_identity::read_imsi(&iccid)).await {
+                Ok(imsi) => return Some(imsi),
+                Err(e) => e.log(),
+            }
+        }
+        None
     }
 
     pub(crate) fn unbind(shared_in: &Arc<RwLock<RadioSimShared>>) -> Result<(), Error> {
@@ -158,6 +251,9 @@ impl RadioSimShared {
             shared.modem_proxy = None;
             shared.sim_proxy = None;
             shared.modem_bound = false;
+            if let Some(watch) = shared.secondary_watch.take() {
+                watch.abort();
+            }
             /* Keep secondary_iccid across reprobe: clearing it here
              * flaps the slot to ABSENT and Android reports the SIM as
              * removed. bind_secondary clears it on a definitive
@@ -171,9 +267,7 @@ impl RadioSimShared {
     }
 
     fn is_initialized(&self) -> bool {
-        self.response.is_some()
-            && self.indication.is_some()
-            && (self.modem_proxy.is_some() || self.sim_proxy.is_some())
+        self.response.is_some() && self.indication.is_some() && self.modem_bound
     }
 
     fn notify_framework(&self) -> Result<(), Error> {
@@ -259,8 +353,12 @@ impl IRadioSimAsyncServer for RadioSim {
         let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
             let slot_map = SlotPortMapping { physicalSlotId: shared.slot_index, portId: 0 };
-            /* There is no SIM object for an empty slot */
+            /* There is no SIM object for an empty slot, nor for a known
+             * secondary card whose slot could not be read yet */
             let Some(sim_proxy) = shared.sim_proxy.as_ref() else {
+                if shared.secondary_iccid.is_some() {
+                    return Err(Error::new("The secondary SIM is not available yet"));
+                }
                 return Ok(CardStatus {
                     cardState: STATE_ABSENT,
                     universalPinState: PinState::UNKNOWN,
@@ -281,7 +379,10 @@ impl IRadioSimAsyncServer for RadioSim {
                 2 => (APP_STATE_PIN, PinState::ENABLED_NOT_VERIFIED),
                 4 => (APP_STATE_PUK, PinState::ENABLED_BLOCKED),
                 _ => {
-                    let imsi = sim_proxy.imsi().await.unwrap_or_default();
+                    let imsi = match &shared.secondary_imsi {
+                        Some(imsi) => imsi.clone(),
+                        None => sim_proxy.imsi().await.unwrap_or_default(),
+                    };
                     if imsi.is_empty() {
                         (APP_STATE_DETECTED, PinState::ENABLED_VERIFIED)
                     } else {
@@ -324,13 +425,23 @@ impl IRadioSimAsyncServer for RadioSim {
     }
     async fn getImsiForApp(&self, serial: i32, _aid: &str) -> binder::Result<()> {
         entry_check!(&self, serial, getImsiForAppResponse, "");
-        let imsi: Result<String, Error> = async {
+        let identity: Result<(String, String), Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-                Ok(sim_proxy.imsi().await?)
-            }.await;
-        match imsi {
-            Ok(imsi) => okay!(&self, serial, getImsiForAppResponse, imsi.as_str()),
+            let imsi = match &shared.secondary_imsi {
+                Some(imsi) => imsi.clone(),
+                None => sim_proxy.imsi().await?,
+            };
+            Ok((sim_proxy.sim_identifier().await.unwrap_or_default(), imsi))
+        }
+        .await;
+        match identity {
+            Ok((iccid, imsi)) => {
+                if !iccid.is_empty() && !imsi.is_empty() {
+                    sharedmut!(&self).last_identity = Some((iccid, imsi.clone()));
+                }
+                okay!(&self, serial, getImsiForAppResponse, imsi.as_str())
+            }
             Err(e) => {
                 e.log();
                 resp_err!(&self, serial, RadioError::INTERNAL_ERR, getImsiForAppResponse, "")
@@ -411,6 +522,16 @@ impl IRadioSimAsyncServer for RadioSim {
         _aid: &str,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, requestIccSimAuthenticationResponse, &def());
+        /* The modem would answer with the primary SIM */
+        if shared!(&self).is_secondary() {
+            return resp_err!(
+                &self,
+                serial,
+                RadioError::REQUEST_NOT_SUPPORTED,
+                requestIccSimAuthenticationResponse,
+                &def()
+            );
+        }
         let Ok(challenge) = BASE64_STANDARD.decode(auth_data) else {
             return invalid_arg!(&self, serial, requestIccSimAuthenticationResponse, &def());
         };
@@ -621,11 +742,6 @@ impl IRadioSimAsyncServer for RadioSim {
         shared.uiccapp_enabled = true;
         shared.card_power_state = CardPowerState::POWER_UP;
         shared.notify_framework()?;
-        if shared.modem_bound && shared.modem_proxy.is_none() {
-            if let Some(ind) = shared.indication.as_ref() {
-                ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
-            }
-        }
 
         Ok(())
     }

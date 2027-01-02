@@ -9,7 +9,7 @@ use crate::utils::{
     qmi::{QmiClient, SERVICE_UIM},
 };
 
-const UIM_GET_CARD_STATUS: u16 = 0x002f;
+pub(crate) const UIM_GET_CARD_STATUS: u16 = 0x002f;
 const UIM_AUTHENTICATE: u16 = 0x0034;
 const UIM_SEND_APDU: u16 = 0x003b;
 const UIM_LOGICAL_CHANNEL: u16 = 0x003f;
@@ -19,6 +19,8 @@ const AUTH_CONTEXT_EAP_SIM: i32 = 128;
 const AUTH_CONTEXT_EAP_AKA: i32 = 129;
 
 const SESSION_PRIMARY_GW: u8 = 0;
+/* The application state and four personalization fields */
+const APPLICATION_STATE_LEN: usize = 5;
 const MAX_APDU_EXCHANGES: usize = 8;
 
 #[derive(Debug, PartialEq)]
@@ -28,9 +30,11 @@ pub(crate) struct IccResponse {
     pub data: Vec<u8>,
 }
 
-struct UsimApplication {
-    slot: u8,
-    aid: Vec<u8>,
+pub(crate) struct Application {
+    pub slot: u8,
+    pub index: u8,
+    pub kind: u8,
+    pub aid: Vec<u8>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -50,24 +54,30 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn parse_primary_application(status: &[u8]) -> Result<UsimApplication, Error> {
+pub(crate) fn card_applications(status: &[u8]) -> Result<Vec<Application>, Error> {
     let mut reader = Reader(status);
-    let primary = reader.take(8)?;
-    let (primary_app, primary_slot) = (primary[0], primary[1]);
+    let mut applications = Vec::new();
+    reader.take(8)?;
     for slot in 0..reader.u8()? {
         reader.take(5)?;
-        for app in 0..reader.u8()? {
-            /* The type, the state and four personalization fields */
-            reader.take(6)?;
+        for index in 0..reader.u8()? {
+            let kind = reader.u8()?;
+            reader.take(APPLICATION_STATE_LEN)?;
             let aid_len = reader.u8()?;
-            let aid = reader.take(aid_len as usize)?;
+            let aid = reader.take(aid_len as usize)?.to_vec();
             reader.take(7)?;
-            if (slot, app) == (primary_slot, primary_app) && !aid.is_empty() {
-                return Ok(UsimApplication { slot: slot + 1, aid: aid.to_vec() });
-            }
+            applications.push(Application { slot, index, kind, aid });
         }
     }
-    Err(Error::new("No primary SIM application"))
+    Ok(applications)
+}
+
+fn primary_application(status: &[u8]) -> Result<Application, Error> {
+    let applications = card_applications(status)?;
+    applications
+        .into_iter()
+        .find(|app| status[..2] == [app.index, app.slot] && !app.aid.is_empty())
+        .ok_or_else(|| Error::new("No primary SIM application"))
 }
 
 fn authenticate_session(
@@ -138,7 +148,8 @@ where
 fn authenticate_channel(uim: &QmiClient, p2: u8, challenge: &[u8]) -> Result<IccResponse, Error> {
     let status = uim.request(UIM_GET_CARD_STATUS, &[])?;
     let status = status.get(&0x10).ok_or(Error::noneopt())?;
-    let UsimApplication { slot, aid } = parse_primary_application(status)?;
+    let Application { slot, aid, .. } = primary_application(status)?;
+    let slot = slot + 1;
 
     let mut aid_tlv = vec![u8::try_from(aid.len())?];
     aid_tlv.extend_from_slice(&aid);
@@ -198,8 +209,8 @@ mod tests {
 
     #[test]
     fn finds_the_primary_application() {
-        let app = parse_primary_application(&card_status()).unwrap();
-        assert_eq!((app.slot, app.aid), (2, vec![0xa0, 2]));
+        let app = primary_application(&card_status()).unwrap();
+        assert_eq!((app.slot, app.kind, app.aid), (1, 2, vec![0xa0, 2]));
     }
 
     #[test]
@@ -207,10 +218,10 @@ mod tests {
         let absent = [
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 2, 0, 0, 0, 3, 0, 2, 0, 0, 0, 3, 0,
         ];
-        assert!(parse_primary_application(&absent).is_err());
+        assert!(primary_application(&absent).is_err());
         let status = card_status();
         for len in 0..status.len() {
-            assert!(parse_primary_application(&status[..len]).is_err());
+            assert!(primary_application(&status[..len]).is_err());
         }
     }
 

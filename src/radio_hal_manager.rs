@@ -190,7 +190,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
                     if feb2.modem_path.borrow().is_none() {
                         feb2.secondary_modem_path.swap(&RefCell::new(Some(path.to_string())));
                         RadioModemShared::bind_secondary(&feb2.radio_modem_shared, &modem_proxy)?;
-                        let iccid = RadioSimShared::bind_secondary(&feb2.radio_sim_shared, &modem_proxy)?;
+                        let iccid = RadioSimShared::bind_secondary(&feb2.radio_sim_shared, &modem_proxy, &rhm.config)?;
                         rhm.config.set_card(1 - slot_index.min(1), iccid, true);
                         info!("Modem \"{}\" bound as secondary identity to slot \"{}\"", path, other);
                     }
