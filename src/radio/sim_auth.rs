@@ -57,7 +57,8 @@ fn parse_primary_application(status: &[u8]) -> Result<UsimApplication, Error> {
     for slot in 0..reader.u8()? {
         reader.take(5)?;
         for app in 0..reader.u8()? {
-            reader.take(7)?;
+            /* The type, the state and four personalization fields */
+            reader.take(6)?;
             let aid_len = reader.u8()?;
             let aid = reader.take(aid_len as usize)?;
             reader.take(7)?;
@@ -188,7 +189,7 @@ mod tests {
         status.extend([0, 0, 0, 0, 0, 0]);
         status.extend([1, 2, 3, 10, 0, 2]);
         for (kind, aid) in [(4u8, [0xa0u8, 4]), (2, [0xa0, 2])] {
-            status.extend([kind, 7, 2, 0, 0, 0, 0, 2]);
+            status.extend([kind, 7, 11, 0, 0, 0, 2]);
             status.extend(aid);
             status.extend([0, 2, 3, 10, 2, 3, 10]);
         }
